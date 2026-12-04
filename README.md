@@ -53,15 +53,27 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
   toward `temp`, never more than `max_ahead_c` above the tank so the
   backup's differential can't trip. It is put back to `normal` when no
   capped zone is charging, on home mode, backup, window end, reload, or
-  when anything it depends on can't be read. Raises go out at most once
-  per 5 min; restores are never held back. Events: `tank_target`,
-  `tank_restore`, `tank_unowned_boost`.
+  when anything it depends on can't be read. Higher raises go out at most
+  once per 5 min; a lower request (the tank fell) and every restore go out
+  at once. Events: `tank_target`, `tank_restore`, `tank_unowned_boost`.
+  - *HBX integration dependency.* The HBX service writes the hot-tank MIN
+    and then the MAX setting (two calls), and the target entity shows the
+    controller's computed target, which could hide a split pair. The app
+    needs `hass_hbxcontrols` with the `hot_tank_min_temp`,
+    `hot_tank_max_temp` and `last_poll` attributes on the target entity.
+    A value counts as read back only when the target, MIN and MAX all
+    show it on a fresh poll (`last_poll` no older than 2 x `hbx_poll_s`).
+    With an older integration (no attributes) there is no boost; a restore
+    that is owed still confirms on the target alone.
   - *Lag cap.* The ECO-600 fires the electric backup when its backup lag
     (`lag_entity`, in min, read each time, never written) runs out with
     the 2nd HP stage on and the tank short of target. A 2nd-stage run is
-    timed from the last tick the stage (`stage2_entity`) was seen off (HA's
-    `last_changed` is not used); the budget only resets when the app sees
-    it off. If the app's first sight of the stage is "on" with no earlier
+    timed from the last fresh HBX poll (`last_poll`) at which the stage
+    (`stage2_entity`) was seen off (HA's `last_changed` is not used). An
+    "off" from a stale feed (HA's cache can sit unchanged when polls
+    stop) doesn't count, and with no fresh poll there's no boost. The
+    budget only resets when the app sees it off, and one HBX poll
+    (`hbx_poll_s`) is taken off it for the stage reading's own lag. If the app's first sight of the stage is "on" with no earlier
     off on record, the start is unknown and there's no boost. The last off
     is persisted every 5 min, so after a restart it's a lower bound.
     Boost ends while more than `restore_margin_min` (15) + one tick is
@@ -71,9 +83,10 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
   - *Guarantee.* With the app running, the first restore is sent at least
     `restore_margin_min` before the earliest moment the lag can expire, and
     it's re-sent every 5 min while the target doesn't read normal (3 sends
-    within the 15 min). The stage reading lags the ECO-600 by up to one HBX
-    poll (60 s at BDL), which comes out of that margin. If the app or
-    AppDaemon is down, nothing is sent until it starts.
+    within the 15 min). The HBX poll delay is already taken off the
+    budget. What the app can't see is how stale the HBX cloud data is
+    relative to the ECO-600 itself. If the app or AppDaemon is down,
+    nothing is sent until it starts.
   - *Restore.* Every restore sends `normal`, whatever the target reads (a
     raise still in flight may land later). The HBX integration shows a
     written value at once and for max(2 x scan interval, 120 s), then the
@@ -88,9 +101,13 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
     an owed restore is re-sent. With boost enabled and no debt, a target
     above `normal` with no record of ours is restored and logged
     (`tank_unowned_boost`); until the target can be read that check stays
-    pending, boost is blocked and `quiesced` is false. `terminate` sends
-    the restore but keeps the debt for the next start. A pending restore
-    blocks re-boosting and keeps `quiesced` false. Alert (once per
+    pending, boost is blocked and `quiesced` is false. The debt is saved
+    before the unowned value is logged; if it can't be saved, the check
+    stays pending. `terminate` sends the restore but keeps the debt for
+    the next start. A pending restore blocks re-boosting. Once the restore
+    has been sent, `quiesced` can be true (so bdl_modes' 15 min handoff
+    isn't held up by the settle time), and `tank_restore_settling` stays
+    true until the debt clears. Alert (once per
     incident, across reloads): the target still isn't normal
     `restore_alert_min` (10) into a restore, or isn't confirmed 10 min
     after settle; plus the 2 min problem hold (longer within 5 min of
@@ -345,8 +362,11 @@ restarts don't send pushes. Each push is also logged as a
 
 - `sensor.thermal_battery_status`: `dry_run` / `idle` / `charging` / `home`.
   Attribute `quiesced` is true once home mode has ended every session, every
-  setpoint restore is confirmed and the tank target is read back at normal
-  (`tank_restore_owed` false, `tank_reconcile_pending` false).
+  setpoint restore is confirmed, no boost is running, and any tank restore
+  has at least been sent (`tank_reconcile_pending` false). While the tank
+  restore waits out its settle time, `tank_restore_settling` (and
+  `tank_restore_owed`) are true; the app keeps re-sending normal until
+  it's confirmed.
   [bdl_modes](https://github.com/sslivins/appdaemon-bdl-modes) waits for it
   before writing thermostats.
   Attributes include the plan, window, observed `charge_duty`, and the

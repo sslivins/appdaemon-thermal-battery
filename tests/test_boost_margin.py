@@ -40,35 +40,67 @@ class FakeHA:
     the written value shows at once (optimistic, for `ttl` s), the
     controller takes it `delay` s later (None = never), then the entity
     shows what the controller has. `reject` raises before sending,
-    `raise_after` raises after sending."""
+    `raise_after` raises after sending.
+
+    The tank target write is two settings (MIN then MAX, as the
+    integration does); the entity's state is the controller's computed
+    target (`computed` = which setting it follows) and its attributes
+    carry both settings plus the integration's last successful poll
+    (every `poll` s, frozen at `stall` when the feed stalls). `partial`:
+    MIN is sent, MAX fails (no optimistic display). `no_mm`: an older
+    integration without the attributes."""
 
     def __init__(self):
         self.now = T0
         self.real = {}       # entity -> controller/HA value
         self.attrs = {}
         self.override = {}   # entity -> (value, until)
-        self.pending = []    # (land_at, seq, entity, value)
+        self.pending = []    # (land_at, seq, entity, value[, part])
         self.calls = []
         self.delay = 0.0
         self.ttl = 120.0
         self.reject = False
         self.raise_after = False
         self.fail = set()    # entities whose reads raise
+        self.mm = {}         # TARGET settings {"min", "max"}
+        self.computed = "max"
+        self.partial = False
+        self.no_mm = False
+        self.poll = 60
+        self.stall = None
         self._seq = 0
 
     def set(self, entity, value, **attrs):
         self.real[entity] = str(value)
         self.override.pop(entity, None)
         self.attrs[entity] = attrs
+        if entity == TARGET:
+            self.mm = {"min": str(value), "max": str(value)}
+
+    def set_mm(self, lo, hi):
+        self.mm = {"min": str(lo), "max": str(hi)}
+        self.real[TARGET] = self.mm[self.computed]
+        self.override.pop(TARGET, None)
 
     def drop(self, entity):
         self.real.pop(entity, None)
+
+    def poll_ts(self):
+        if self.stall is not None:
+            return self.stall
+        return T0 + (self.now - T0) // self.poll * self.poll
 
     def _land(self):
         due = sorted(p for p in self.pending if p[0] <= self.now)
         for p in due:
             self.pending.remove(p)
-            self.real[p[2]] = str(p[3])
+            e, v = p[2], str(p[3])
+            if e == TARGET:
+                for part in ([p[4]] if len(p) > 4 else ["min", "max"]):
+                    self.mm[part] = v
+                self.real[e] = self.mm[self.computed]
+            else:
+                self.real[e] = v
 
     def shown(self, entity):
         self._land()
@@ -86,6 +118,15 @@ class FakeHA:
             return None
         s = {"state": v, "last_reported": iso(self.now),
              "attributes": dict(self.attrs.get(entity, {}))}
+        if entity == TARGET:
+            o = self.override.get(TARGET)
+            lo, hi = ((o[0], o[0]) if o and self.now < o[1]
+                      else (self.mm.get("min"), self.mm.get("max")))
+            if not self.no_mm:
+                s["attributes"].update(
+                    hot_tank_min_temp=None if lo is None else float(lo),
+                    hot_tank_max_temp=None if hi is None else float(hi),
+                    last_poll=iso(self.poll_ts()))
         if attribute == "all":
             return s
         if attribute:
@@ -98,11 +139,17 @@ class FakeHA:
         self.calls.append((self.now, svc, kw))
         if svc == "number/set_value":
             e, v = kw["entity_id"], kw["value"]
-            self.override[e] = (str(v), self.now + self.ttl)
+            parts = ["min"] if (self.partial and e == TARGET) else [
+                "min", "max"]
             if self.delay is not None:
-                self._seq += 1
-                self.pending.append((self.now + self.delay, self._seq, e, v))
+                for part in parts:
+                    self._seq += 1
+                    self.pending.append((self.now + self.delay, self._seq,
+                                         e, v, part))
                 self._land()
+            if self.partial and e == TARGET:
+                raise RuntimeError("max write failed")
+            self.override[e] = (str(v), self.now + self.ttl)
             if self.raise_after:
                 raise RuntimeError("timeout after dispatch")
 
@@ -152,6 +199,7 @@ def db_app(ha=None, db=None):
     app.stage2_entity, app.lag_entity = STAGE2, LAG
     app.restore_margin_s, app.restore_alert_s = 900.0, 600.0
     app.restore_settle_s, app.tick_s = 900.0, 30
+    app.hbx_poll_s = 60.0
     app.problem_confirm_s, app.startup_grace_s = 120.0, 300.0
     app._t_start = T0 - 3600
     app.notify_services, app.remote_notify = [], []
@@ -214,9 +262,11 @@ class TankBoostCapTests(Base):
         self.ha.set(STAGE2, "on")
         self.tick(30)                      # on since the last off: 0
         self.assertEqual(self.app._tb["s2"]["on"], T0)
-        self.tick(3600 - 931)              # 931 s left: boost holds
+        # budget: lag - one HBX poll (the stage may have come on just
+        # after the poll that saw it off)
+        self.tick(3600 - 60 - 931)         # 931 s left: boost holds
         self.assertEqual(self.ha.writes, [(TARGET, 35.0)])
-        self.tick(3600 - 930)              # margin + one tick left
+        self.tick(3600 - 60 - 930)         # margin + one tick left
         self.assertEqual(self.ha.writes[-1], (TARGET, 27.8))
         self.assertTrue(self.app._tb["restoring"])
 
@@ -261,7 +311,7 @@ class TankBoostCapTests(Base):
         self.ha.set(STAGE2, "on")
         self.tick(700)
         self.assertEqual(app._tb["s2"]["on"], T0 + 600)
-        self.assertEqual(app._lag_left(T0 + 700, "on"), 3500)
+        self.assertEqual(app._lag_left(T0 + 700, "on"), 3600 - 60 - 100)
         self.assertEqual(self.ha.writes, [(TARGET, 35.0)])
         self.assertFalse(app._tb.get("restoring"))
 
@@ -368,8 +418,10 @@ class RestoreSafetyTests(Base):
             if t > 2000:
                 self.assertEqual(self.target(), 27.8)
             if kv(self.app)["owe"]:
+                # handoff waits only for the dispatch; the debt is separate
                 self.app.live["zones"]["z"]["session"] = None
-                self.assertFalse(self.app._quiesced())
+                self.assertTrue(self.app._tank_settling())
+                self.assertTrue(self.app._quiesced())
         self.assertIsNotNone(cleared_at)
         sends = self.ha.write_times(27.8)
         self.assertEqual(sends[0], 30)
@@ -400,17 +452,51 @@ class RestoreSafetyTests(Base):
         self.assertEqual(self.target(), 27.8)
         self.assertEqual(self.ha.real[TARGET], "27.8")
 
-    def test_quiesced_false_until_confirmed(self):
+    def test_mid_boost_home_handoff_quiesces_on_dispatch(self):
+        """bdl_modes waits <= 900 s for quiesced; the 15-min settle only
+        holds the debt (tank_restore_settling), not the handoff."""
         self.tick(0)
         self.ha.set(AWAY, "off")
         self.app.live["zones"]["z"]["session"] = None
-        self.app.boost_enabled = False
-        self.tick(30)
-        self.assertEqual(self.target(), 27.8)
-        self.tick(900)
-        self.assertFalse(self.app._quiesced())     # settle not over
-        self.tick(930)
+        self.assertFalse(self.app._quiesced())     # raise not undone yet
+        self.tick(30)                              # restore dispatched
+        self.assertEqual(self.ha.writes[-1], (TARGET, 27.8))
         self.assertTrue(self.app._quiesced())
+        self.assertTrue(self.app._tank_settling())
+        self.assertTrue(kv(self.app)["owe"])
+        self.tick(900)
+        self.assertTrue(kv(self.app)["owe"])        # settle not over
+        self.tick(930)
+        self.assertFalse(kv(self.app)["owe"])
+        self.assertFalse(self.app._tank_settling())
+        self.assertTrue(self.app._quiesced())
+
+    def test_handoff_waits_while_restore_cannot_be_dispatched(self):
+        self.tick(0)
+        self.ha.set(AWAY, "off")
+        self.app.live["zones"]["z"]["session"] = None
+        self.ha.reject = True                      # service call fails
+        self.run_to(30, 600)
+        self.assertFalse(self.app._quiesced())
+        self.assertFalse(self.app._tank_settling())
+        self.ha.reject = False
+        self.run_to(630, 660)                      # retry at 330 + 300
+        self.assertTrue(self.app._quiesced())
+
+    def test_unresolved_restore_hands_off_but_keeps_debt_and_alerts(self):
+        """Dispatched but the ECO never takes it: thermostats can be
+        handed over (bdl_modes never touches the tank); the debt stays,
+        the restore is re-sent and the alert fires."""
+        self.tick(0)
+        self.ha.delay, self.ha.ttl = None, 0
+        self.ha.set(AWAY, "off")
+        self.app.live["zones"]["z"]["session"] = None
+        self.run_to(30, 3600)
+        self.assertTrue(self.app._quiesced())
+        self.assertTrue(kv(self.app)["owe"])
+        self.assertGreaterEqual(len(self.ha.write_times(27.8)), 10)
+        self.assertEqual(len(self.ha.svc("persistent_notification/create")),
+                         1)
 
     def test_pending_restore_inhibits_reboost(self):
         self.tick(0)
@@ -546,6 +632,147 @@ class UnownedCheckTests(Base):
         self.assertEqual(self.ha.writes, [(TARGET, 35.0)])
 
 
+class FallingTankTests(Base):
+    def test_lower_request_is_sent_at_once(self):
+        """Raised to 35, then the tank falls: the lower target goes out
+        on the next tick, not after the 5-min raise throttle."""
+        self.tick(0)                           # tank 30 -> 35
+        for t, tank in ((60, 25.0), (90, 24.0), (120, 24.0)):
+            self.ha.set(TANK, tank)
+            self.tick(t)
+            self.assertLessEqual(self.target() - tank, 6.0 + 0.05)
+        self.assertEqual(self.ha.writes,
+                         [(TARGET, 35.0), (TARGET, 31.0), (TARGET, 30.0)])
+        self.ha.set(TANK, 26.0)                # rising again: throttled
+        self.run_to(150, 360)
+        self.assertEqual(self.ha.writes[-1], (TARGET, 30.0))
+        self.tick(390)                         # 300 s after the last raise
+        self.assertEqual(self.ha.writes[-1], (TARGET, 32.0))
+
+    def test_falling_below_normal_plus_tolerance_restores(self):
+        self.tick(0)
+        self.ha.set(TANK, 20.0)                # want 26 < normal
+        self.tick(30)
+        self.assertEqual(self.ha.writes[-1], (TARGET, 27.8))
+        self.assertTrue(self.app._tb["restoring"])
+
+
+class HbxFreshnessTests(Base):
+    def test_stalled_feed_does_not_advance_stage_off(self):
+        """HA keeps showing 'off' from a stalled feed for 30 min; the
+        stage really came on early. When the feed returns showing 'on',
+        the run is timed from the last off seen on a current poll."""
+        self.tick(0)                           # off on poll T0
+        self.ha.stall = T0                     # feed stops after T0
+        self.run_to(30, 1800)
+        self.assertEqual(self.app._tb["s2"]["off_seen"], T0)
+        # stale feed: boost ends at the first stale tick (> 2 polls old),
+        # the restore can't be verified so it is re-sent, nothing raised
+        self.assertEqual(self.ha.writes[0], (TARGET, 35.0))
+        self.assertEqual({v for _, v in self.ha.writes[1:]}, {27.8})
+        self.assertEqual(self.ha.write_times(27.8)[0], 150)
+        self.assertTrue(kv(self.app)["owe"])
+        self.ha.stall = None
+        self.ha.set(STAGE2, "on")
+        self.tick(1830)
+        self.assertEqual(self.app._tb["s2"]["on"], T0)
+        self.assertEqual(self.app._lag_left(T0 + 1830, "on"),
+                         3600 - 60 - 1830)
+
+    def test_missed_ticks_keep_the_last_fresh_off(self):
+        self.tick(0)
+        self.ha.set(STAGE2, "on")              # no ticks for 45 min
+        self.tick(2700)                        # 3540 - 2700 = 840 left
+        self.assertEqual(self.app._tb["s2"]["on"], T0)
+        self.assertEqual(self.ha.writes[-1], (TARGET, 27.8))
+
+    def test_off_is_dated_by_the_poll_not_the_tick(self):
+        self.tick(119)                         # poll at 60
+        self.assertEqual(self.app._tb["s2"]["off_seen"], T0 + 60)
+
+    def test_no_boost_without_a_current_poll_or_min_max(self):
+        for setup in (lambda: setattr(self.ha, "stall", T0 - 121),
+                      lambda: setattr(self.ha, "no_mm", True),
+                      lambda: setattr(self.ha, "stall", T0 + 3600)):
+            with self.subTest():
+                self.setUp()
+                setup()
+                self.run_to(0, 300)
+                self.assertEqual(self.ha.writes, [])
+
+
+class MinMaxVerifyTests(Base):
+    def test_partial_restore_masked_by_computed_target_is_not_confirmed(
+            self):
+        """MIN goes to normal, MAX stays 35 and the computed target
+        follows MIN: reads normal, but the restore must not confirm."""
+        self.ha.computed = "min"
+        self.tick(0)
+        self.ha.partial = True
+        self.ha.set(AWAY, "off")
+        self.run_to(30, 2400)
+        self.assertEqual(self.target(), 27.8)  # looks restored
+        self.assertEqual(self.ha.mm["max"], "35.0")
+        self.assertTrue(kv(self.app)["owe"])
+        self.assertGreaterEqual(len(self.ha.write_times(27.8)), 7)
+        self.ha.partial = False
+        self.run_to(2430, 3600)
+        self.assertEqual(self.ha.mm, {"min": "27.8", "max": "27.8"})
+        self.assertFalse(kv(self.app)["owe"])
+
+    def test_stale_poll_does_not_confirm(self):
+        self.tick(0)
+        self.ha.set(AWAY, "off")
+        self.tick(30)
+        self.ha.stall = T0 + 60
+        self.run_to(60, 1800)
+        self.assertTrue(kv(self.app)["owe"])
+        self.ha.stall = None                   # re-sent while stale
+        last = self.ha.write_times(27.8)[-1]
+        self.run_to(1830, 3600)
+        self.assertFalse(kv(self.app)["owe"])
+        self.assertGreaterEqual(last, 1500)
+
+    def test_older_integration_confirms_on_target_alone(self):
+        """No min/max attributes: no boost can run, so a debt left from
+        before (or an unowned one) confirms on the target."""
+        self.ha.no_mm = True
+        self.ha.set(TARGET, 35.0)
+        self.app._tank_reconcile(self.ha.now)
+        self.assertEqual(self.ha.writes, [(TARGET, 27.8)])
+        self.run_to(30, 930)
+        self.assertFalse(kv(self.app)["owe"])
+
+
+class UnownedIntentTests(Base):
+    def test_split_max_counts_as_unowned_boost(self):
+        self.ha.set_mm(27.8, 35.0)
+        self.ha.computed = "min"
+        self.ha.set_mm(27.8, 35.0)
+        self.app._tank_reconcile(self.ha.now)
+        self.assertEqual(self.ha.writes, [(TARGET, 27.8)])
+        self.assertTrue(kv(self.app)["owe"])
+
+    def test_event_failure_after_intent_still_restores(self):
+        self.ha.set(TARGET, 35.0)
+        self.app._event = Mock(side_effect=RuntimeError("db write failed"))
+        self.app._tank_reconcile(self.ha.now)
+        self.assertTrue(kv(self.app)["owe"])
+        self.assertFalse(self.app._reconcile_pending)
+        self.assertEqual(self.ha.writes, [(TARGET, 27.8)])
+
+    def test_unsaved_intent_keeps_check_pending_but_still_restores(self):
+        self.ha.set(TARGET, 35.0)
+        self.app._kv_set = Mock(side_effect=sqlite3.OperationalError(
+            "disk I/O error"))
+        self.app._tank_reconcile(self.ha.now)
+        self.assertTrue(self.app._reconcile_pending)
+        self.assertFalse(self.app._quiesced())
+        self.assertEqual(self.ha.writes, [(TARGET, 27.8)])
+        self.run_to(30, 900)                   # no raise while pending
+        self.assertEqual({v for _, v in self.ha.writes}, {27.8})
+
+
 class InitializeRecoveryTests(unittest.TestCase):
     """Real initialize() against an existing DB."""
 
@@ -621,7 +848,8 @@ class InitializeRecoveryTests(unittest.TestCase):
         self.assertEqual(self.order[:4],
                          [("write", TARGET, 27.8), ("every", "_tank_tick"),
                           "migrate", "weather"])
-        self.assertFalse(app._quiesced())       # not confirmed yet
+        self.assertTrue(app._tank_settling())    # dispatched, not settled
+        self.assertTrue(app._quiesced())
         self.ha.now = T0 + 900
         app._tank_tick({})
         self.assertFalse(app._kv_get("tank_boost")["owe"])

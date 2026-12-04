@@ -126,9 +126,15 @@ def run(db, rows, variant):
                 settle > 0 and not away_covered(db, r["zone"], r["issued"],
                                                 settle, r["ce"]))
             else "")
-        # same scored nights for every variant: the strictest exclusion
-        r["skip"] = bool(base or home_before(db, r["zone"], r["issued"],
-                                             EVAL_SETTLE_H, r["ce"]))
+        # same scored nights for every variant, and the production rule
+        # for a valid night (clean, graded, away and covered) at the
+        # strictest settle window
+        r["skip"] = bool(
+            base or not r["graded"]
+            or home_before(db, r["zone"], r["issued"], EVAL_SETTLE_H,
+                           r["ce"])
+            or not away_covered(db, r["zone"], r["issued"], EVAL_SETTLE_H,
+                                r["ce"]))
     res = []
     for r in rows:
         if not r["eval"] or r["skip"]:

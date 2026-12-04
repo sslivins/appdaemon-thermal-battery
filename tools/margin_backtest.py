@@ -23,6 +23,7 @@ import math
 import os
 import sqlite3
 import sys
+from zoneinfo import ZoneInfo
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
@@ -31,6 +32,8 @@ import tb_slab  # noqa: E402
 TARGET_LOW = 12.5
 FLOOR = 12.0
 EVAL_SETTLE_H = 48
+GRADE_TIME = (9, 0)    # thermal_battery.yaml grade_time
+TZ = ZoneInfo("America/Vancouver")
 LIVE = ("main_floor", "basement_bunk_rooms", "master_bedroom", "ski_room")
 VARIANTS = [
     # name, exclude, settle_h, quantile, days, fill_days, max_c
@@ -62,7 +65,7 @@ def load(db, since):
             "cycle": cid, "zone": zone, "issued": issued, "target": target,
             "capped": bool(capped), "l0": l0, "lw": lw, "err": hind - act,
             "act": act, "reasons": [r.strip() for r in (reason or "").split(";")],
-            "eval": cid >= since,
+            "eval": cid >= since, "ce": cycle_end(cid),
         })
     return out
 
@@ -79,12 +82,21 @@ def recent_errors(rows, now, days, min_n, fill_days):
     return recent + older[:min_n - len(recent)]
 
 
-def home_before(db, zone, issued, hours):
+def cycle_end(cid):
+    """Grade time the day after the cycle date (the app's `ce`)."""
+    d = dt.datetime.strptime(cid, "%Y-%m-%d").replace(
+        hour=GRADE_TIME[0], minute=GRADE_TIME[1], tzinfo=TZ)
+    return (d + dt.timedelta(days=1)).timestamp()
+
+
+def home_before(db, zone, issued, hours, ce):
+    """Home mode from `hours` before the decision through the end of the
+    graded cycle - the same check as ThermalBattery._margin_exclusion."""
     if hours <= 0:
         return False
     return bool(db.execute(
         "SELECT 1 FROM samples WHERE zone=? AND ts>=? AND ts<? AND away=0"
-        " LIMIT 1", (zone, issued - hours * 3600, issued)).fetchone())
+        " LIMIT 1", (zone, issued - hours * 3600, ce)).fetchone())
 
 
 def run(db, rows, variant):
@@ -93,11 +105,12 @@ def run(db, rows, variant):
     for r in rows:
         base = tb_slab.margin_exclusion(r["reasons"])
         r["excl"] = base or (
-            "home before" if home_before(db, r["zone"], r["issued"], settle)
+            "home before" if home_before(db, r["zone"], r["issued"], settle,
+                                         r["ce"])
             else "")
         # same scored nights for every variant: the strictest exclusion
         r["skip"] = bool(base or home_before(db, r["zone"], r["issued"],
-                                             EVAL_SETTLE_H))
+                                             EVAL_SETTLE_H, r["ce"]))
     res = []
     for r in rows:
         if not r["eval"] or r["skip"]:

@@ -56,7 +56,9 @@ except ImportError:  # pragma: no cover
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 SP_TOL = 0.3  # setpoint comparison tolerance (C)
-DIFF_TOL = 0.05  # backup differential read-back tolerance (entity step 0.1)
+TANK_TOL = 0.25  # tank target read-back tolerance (C)
+TANK_RETRY_S = 300  # re-send an unconfirmed tank target write after this
+STAGE2_MAX_S = 6 * 3600  # a remembered stage-2 start older than this is stale
 # Bump when the slab model's units/inputs change: older fits refit at start.
 SLAB_FIT_VERSION = 2
 
@@ -89,6 +91,8 @@ def _parse_iso(v):
 
 
 class ThermalBattery(hass.Hass):
+    _has_excluded = False   # decisions.excluded exists (set at start)
+    _tb = None              # tank boost state (kv tank_boost)
 
     # ================================================================ setup ==
     def initialize(self):
@@ -158,15 +162,17 @@ class ThermalBattery(hass.Hass):
         self.boost_temp = float(tb.get("temp", 35.0))
         self.boost_normal = float(tb.get("normal", 27.8))
         self.boost_ahead = float(tb.get("max_ahead_c", 6.0))
-        # The ECO-0600 also fires the electric backup when target - tank
-        # exceeds its backup differential. While boosting, raise it to
-        # backup_diff_c (written and confirmed before the target goes up),
-        # and put the normal value back after the target is restored. The
-        # normal value is read from the entity before each boost (never
-        # while boosted) and kept in kv, so a crash still restores it.
-        self.diff_entity = tb.get("backup_diff_entity")
-        self.diff_boost = float(tb.get("backup_diff_c", 15.0))
-        self.diff_normal = float(tb.get("backup_diff_normal", 8.0))
+        # The ECO-0600 fires the electric backup when its backup lag runs
+        # out with the 2nd HP stage still on (tank short of target). A boost
+        # keeps the stages running, so it must be over - target restored
+        # and confirmed - restore_margin_min before the lag can expire,
+        # timed from the 2nd stage turning on. No boost while the stage or
+        # the lag can't be read.
+        self.stage2_entity = tb.get("stage2_entity")
+        self.lag_entity = tb.get("lag_entity")
+        self.restore_margin_s = float(tb.get("restore_margin_min", 15)) * 60
+        # A restore not confirmed after this long alerts (once).
+        self.restore_alert_s = float(tb.get("restore_alert_min", 10)) * 60
         self.override_grace_s = float(a.get("override_grace_s", 120))
 
         self.learn_alpha = float(a.get("learn_alpha", 0.3))
@@ -279,16 +285,6 @@ class ThermalBattery(hass.Hass):
             os.path.dirname(os.path.abspath(__file__)), "thermal_battery.db"))
         self._db_lock = threading.Lock()
         self._db = sqlite3.connect(self.db_path, check_same_thread=False)
-        self._init_db()
-        self._backfill_margin_excl()
-
-        self.k = self._load_k()
-        self._bdiff = self._kv_get("boost_diff") or {
-            "normal": None, "active": False, "set": None, "tries": 0}
-        self.live = self._kv_get("live")
-        self.pending_grade = self._kv_get("pending_grade")
-        self._slab_params = self._kv_get("slab_params") or {}
-        self.weather_ok_ts = (self._kv_get("weather_ok_ts") or 0)
         self._problems = {}
         self._pending = {}
         self._t_start = time.time()
@@ -296,6 +292,26 @@ class ThermalBattery(hass.Hass):
         # after startup (e.g. HA restart: ESPHome sensors reconnect late).
         self.problem_confirm_s = float(a.get("problem_confirm_s", 120))
         self.startup_grace_s = float(a.get("startup_grace_s", 300))
+        # ECO-0600 first: a tank target we (may have) left raised goes back
+        # before any planning, weather, grading or migration work.
+        self._init_kv()
+        self._tb = self._tb_load()
+        try:
+            self._tank_reconcile(time.time())
+        except Exception as exc:  # noqa: BLE001
+            self.log("tank reconcile failed: %s" % exc, level="ERROR")
+        self._init_db()
+        self._has_excluded = False
+        try:
+            self._migrate_margin()
+        except Exception as exc:  # noqa: BLE001
+            self.log("margin migration failed: %s" % exc, level="ERROR")
+
+        self.k = self._load_k()
+        self.live = self._kv_get("live")
+        self.pending_grade = self._kv_get("pending_grade")
+        self._slab_params = self._kv_get("slab_params") or {}
+        self.weather_ok_ts = (self._kv_get("weather_ok_ts") or 0)
         self._last_tick = None
         self._last_sample = 0
         self._backup_clear_since = None
@@ -343,20 +359,19 @@ class ThermalBattery(hass.Hass):
 
     def terminate(self):
         try:
+            if (self._tb or {}).get("owe"):
+                # Dispatch only: the debt stays persisted and the next
+                # start confirms (or retries) it.
+                self._tank_restore_dispatch(time.time(), "terminate")
+        except Exception as exc:  # noqa: BLE001
+            self.log("terminate tank restore failed: %s" % exc, level="ERROR")
+        try:
             if self.live:
                 for name, zs in self.live["zones"].items():
                     if zs.get("session"):
                         self._end_session(name, "terminate", restore=True,
                                           done=False)
-                if self.boost_enabled and self.live.get("boost_active"):
-                    # tick restores (and confirms) after reload too
-                    self._set_tank_target(self.boost_normal, "terminate")
                 self._save_live()
-            if self.boost_enabled and self._bdiff.get("active"):
-                # Target first (above), then the differential; flags stay set
-                # so the next start confirms both. If the app stays down,
-                # the normal differential is back in place.
-                self._set_backup_diff(self._diff_normal_value(), "terminate")
         except Exception as exc:  # noqa: BLE001
             self.log("terminate restore failed: %s" % exc, level="ERROR")
         if self._mqtt:
@@ -439,15 +454,21 @@ class ThermalBattery(hass.Hass):
                       " rate REAL, state TEXT, params TEXT,"
                       " added REAL, hind_low REAL, actual_low REAL,"
                       " PRIMARY KEY(cycle_id, zone))")
-            try:  # why a scored night is kept out of the margin ('' = in)
-                c.execute("ALTER TABLE decisions ADD COLUMN excluded TEXT")
-            except sqlite3.OperationalError:
-                pass
             c.commit()
+
+    def _init_kv(self):
+        """Just what the ECO-0600 recovery needs, before anything else."""
+        with self._db_lock:
+            self._db.execute("CREATE TABLE IF NOT EXISTS kv (key TEXT"
+                             " PRIMARY KEY, value TEXT)")
+            self._db.execute("CREATE TABLE IF NOT EXISTS events (ts INTEGER,"
+                             " zone TEXT, event TEXT, detail TEXT)")
+            self._db.commit()
 
     def _margin_exclusion(self, cycle_id, zone, issued, ce):
         """-> why this decision's hindcast error shouldn't feed the margin,
-        or '' if it should."""
+        or '' if it should. Home mode counts from home_settle_h before the
+        decision through the end of the graded cycle."""
         with self._db_lock:
             r = self._db.execute(
                 "SELECT reason FROM cycles WHERE cycle_id=? AND zone=?",
@@ -463,15 +484,23 @@ class ThermalBattery(hass.Hass):
                                         % self.margin_settle_h) if x)
         return why
 
-    def _backfill_margin_excl(self):
-        """One-off: classify decisions scored before `excluded` existed."""
-        if self._kv_get("margin_excl_v1"):
-            return
+    def _migrate_margin(self):
+        """Add decisions.excluded if missing and classify every scored row
+        that isn't yet (NULL = unknown, never counted in the margin). Runs
+        each start, so an interrupted backfill resumes."""
+        t0 = time.time()
         with self._db_lock:
+            cols = {r[1] for r in self._db.execute(
+                "PRAGMA table_info(decisions)")}
+            if "excluded" not in cols:
+                self._db.execute(
+                    "ALTER TABLE decisions ADD COLUMN excluded TEXT")
+                self._db.commit()
             rows = self._db.execute(
                 "SELECT cycle_id, zone, issued_ts FROM decisions WHERE"
                 " hind_low IS NOT NULL AND excluded IS NULL").fetchall()
-        n = 0
+        self._has_excluded = True
+        updates = []
         for cid, zone, issued in rows:
             try:
                 ce = dt.datetime.strptime(cid, "%Y-%m-%d").replace(
@@ -479,17 +508,19 @@ class ThermalBattery(hass.Hass):
                     tzinfo=self.tz) + dt.timedelta(days=1)
             except ValueError:
                 continue
-            why = self._margin_exclusion(cid, zone, issued, ce.timestamp())
-            n += bool(why)
-            with self._db_lock:
-                self._db.execute(
+            updates.append((self._margin_exclusion(cid, zone, issued,
+                                                   ce.timestamp()),
+                            cid, zone))
+        if not updates:
+            return
+        with self._db_lock:
+            with self._db:    # one transaction
+                self._db.executemany(
                     "UPDATE decisions SET excluded=? WHERE cycle_id=? AND"
-                    " zone=?", (why, cid, zone))
-                self._db.commit()
-        self._kv_set("margin_excl_v1", {"rows": len(rows), "excluded": n})
-        if rows:
-            self.log("margin backfill: %d of %d scored nights excluded"
-                     % (n, len(rows)))
+                    " zone=?", updates)
+        self.log("margin backfill: %d of %d scored nights excluded (%.2fs)"
+                 % (sum(1 for u in updates if u[0]), len(updates),
+                    time.time() - t0))
 
     def _kv_get(self, key):
         with self._db_lock:
@@ -812,10 +843,7 @@ class ThermalBattery(hass.Hass):
         if self.live:
             self._event(None, "late_grade", self.live.get("cycle_id"))
             self._grade()
-        owe = bool(self.live and self.live.get("boost_active"))
         self.live = self._new_live(cs, partial=True)
-        if owe:
-            self.live["boost_active"] = True
         self._make_plan()
 
     def _on_grade_time(self, kwargs):
@@ -831,8 +859,6 @@ class ThermalBattery(hass.Hass):
                 if zs.get("session"):
                     self._end_session(name, "grade", restore=True)
         self.live = self._new_live(cs, partial=False)
-        if old and old.get("boost_active"):
-            self.live["boost_active"] = True   # still owe a restore
         held = []
         if old:
             for name, zs in old["zones"].items():
@@ -1247,15 +1273,18 @@ class ThermalBattery(hass.Hass):
 
     def _margin(self, name, now):
         """-> (margin C, n errors): how far above target_low to size a slab
-        charge, from the zone's recent hindcast optimism."""
-        with self._db_lock:
-            rows = self._db.execute(
-                "SELECT hind_low - actual_low FROM decisions WHERE zone=?"
-                " AND issued_ts>=? AND hind_low IS NOT NULL AND actual_low"
-                " IS NOT NULL AND COALESCE(excluded, '')=''",
-                (name, int(now - self.margin_days * 86400))
-            ).fetchall()
-        errs = [r[0] for r in rows]
+        charge, from the zone's recent hindcast optimism. Only nights
+        classified as valid (excluded = '') count."""
+        if not self._has_excluded:
+            errs = []
+        else:
+            with self._db_lock:
+                rows = self._db.execute(
+                    "SELECT hind_low - actual_low FROM decisions WHERE"
+                    " zone=? AND issued_ts>=? AND hind_low IS NOT NULL AND"
+                    " actual_low IS NOT NULL AND excluded=''",
+                    (name, int(now - self.margin_days * 86400))).fetchall()
+            errs = [r[0] for r in rows]
         return tb_slab.error_margin(
             errs, self.margin_quantile, self.margin_min_n,
             self.margin_default, self.margin_max), len(errs)
@@ -1280,13 +1309,27 @@ class ThermalBattery(hass.Hass):
             act = tb_slab.robust_low(steps, ns, ce)
             added = sum(r["q"] for r in steps) * 100.0
             hl = min(hind) if hind else None
-            why = self._margin_exclusion(cycle_id, zone, issued, ce)
+            why = None
+            if self._has_excluded:
+                try:
+                    why = self._margin_exclusion(cycle_id, zone, issued, ce)
+                except Exception as exc:  # noqa: BLE001
+                    self.log("margin classify %s failed: %s" % (zone, exc),
+                             level="WARNING")
             with self._db_lock:
-                self._db.execute(
-                    "UPDATE decisions SET added=?, hind_low=?, actual_low=?,"
-                    " excluded=? WHERE cycle_id=? AND zone=?",
-                    (round(added, 1), None if hl is None else round(hl, 2),
-                     act, why, cycle_id, zone))
+                if self._has_excluded:
+                    self._db.execute(
+                        "UPDATE decisions SET added=?, hind_low=?,"
+                        " actual_low=?, excluded=? WHERE cycle_id=? AND"
+                        " zone=?",
+                        (round(added, 1), None if hl is None
+                         else round(hl, 2), act, why, cycle_id, zone))
+                else:
+                    self._db.execute(
+                        "UPDATE decisions SET added=?, hind_low=?,"
+                        " actual_low=? WHERE cycle_id=? AND zone=?",
+                        (round(added, 1), None if hl is None
+                         else round(hl, 2), act, cycle_id, zone))
                 self._db.commit()
             if hl is not None and act is not None:
                 out.append("%s added %.0f model %.1f act %.1f%s" % (
@@ -1582,8 +1625,13 @@ class ThermalBattery(hass.Hass):
             self.log("tick failed: %s" % exc, level="ERROR")
             self._set_problem("tick", True, "Thermal Battery tick crashed: %s"
                               % exc)
-            return
-        self._set_problem("tick", False)
+        else:
+            self._set_problem("tick", False)
+        # Own path: zone/planning failures above can't skip a restore.
+        try:
+            self._tank_boost(time.time())
+        except Exception as exc:  # noqa: BLE001
+            self.log("tank boost failed: %s" % exc, level="ERROR")
 
     def _tick_inner(self):
         live = self.live
@@ -1734,10 +1782,6 @@ class ThermalBattery(hass.Hass):
             except Exception as exc:  # noqa: BLE001
                 self.log("slab decision failed: %s" % exc, level="WARNING")
         self._maybe_start_sessions(away, backup, now)
-        try:
-            self._tank_boost(away, backup, now)
-        except Exception as exc:  # noqa: BLE001
-            self.log("tank boost failed: %s" % exc, level="WARNING")
         self._stale_check(self.supply_entity, sup, sup_age, any_flow_long)
 
         if samples:
@@ -1933,110 +1977,196 @@ class ThermalBattery(hass.Hass):
                            "slab" if zs.get("slab") else "k fallback"))
             active += add
 
-    def _tank_boost(self, away, backup, now):
+    # ========================================================== tank boost ==
+    # State (kv "tank_boost"), persisted before every write so a crash or
+    # reload can't strand a raised ECO-0600 tank target:
+    #   owe        a raise was (or may have been) dispatched; restore owed
+    #   entity     the target entity written (config changes can't strand it)
+    #   normal     the value to restore
+    #   restoring  restore in progress (inhibits any re-boost)
+    #   set        [value, ts] of the last write (retry pacing)
+    #   restore_since / alerted   unresolved-restore alerting (once)
+    #   stage2_on  when the 2nd HP stage was first seen on
+    def _tb_load(self):
+        st = self._kv_get("tank_boost")
+        if st is None:
+            st = {"owe": False}
+            old = self._kv_get("live") or {}
+            if old.get("boost_active"):
+                # pre-kv versions kept the debt in live
+                st.update(owe=True, entity=self.boost_entity,
+                          normal=self.boost_normal)
+        if st.get("owe") and not st.get("entity"):
+            self.log("tank restore owed but no target entity on record;"
+                     " dropping it", level="ERROR")
+            st = {"owe": False}
+        if st.get("owe") and st.get("alerted"):
+            # alerted before the reload: keep the incident open silently so
+            # confirmation sends "recovered" and nothing re-alerts
+            self._problems["tank_restore"] = self._restore_msg(st, None)
+        return st
+
+    def _tb_save(self):
+        self._kv_set("tank_boost", self._tb)
+
+    def _restore_msg(self, st, cur):
+        return ("ECO-0600 tank target %s is %s, can't restore it to %.1f"
+                % (st.get("entity"), "unavailable" if cur is None
+                   else "%.1f" % cur, float(st.get("normal") or 0)))
+
+    def _tank_reconcile(self, now):
+        """Startup, before anything else: put back a target we may have
+        left raised, or one that looks boosted with no record of ours."""
+        st = self._tb
+        if st.get("owe"):
+            self.log("startup: tank target restore owed (%s -> %.1f)"
+                     % (st.get("entity"), float(st.get("normal"))),
+                     level="WARNING")
+            self._tank_restore_dispatch(now, "startup")
+            return
         if not self.boost_enabled:
             return
-        live = self.live
-        want = self.boost_normal
-        if (away and not backup and self._in_window(now) and any(
-                zs["session"] and not zs["session"].get("probe")
-                and zs.get("capped") for zs in live["zones"].values())):
-            tank, age = self._read(self.boost_tank_entity)
-            if tank is not None and age is not None and age < 900:
-                want = max(self.boost_normal,
-                           min(self.boost_temp, tank + self.boost_ahead))
-        if want <= self.boost_normal and not live.get("boost_active"):
-            # Never raised (or restore confirmed): the target is normal, so
-            # the backup differential can go back too (also after a crash
-            # between the two restores).
-            self._backup_diff(False, now)
-            return
-        if want > self.boost_normal and not self._backup_diff(True, now):
-            return    # differential first: no boosted target at the normal diff
         cur, _ = self._read(self.boost_entity)
-        if cur is not None:
-            if want <= self.boost_normal:
-                if abs(cur - want) < 0.25:
-                    live["boost_active"] = False
-                    self._event(None, "tank_restore", "confirmed %.1f" % cur)
-                    self._backup_diff(False, now)
-                    return
-            elif abs(cur - want) < (0.25 if want >= self.boost_temp
-                                    else 1.0):
-                return    # close enough while stepping up
-        last = live.get("boost_set")
-        if last and abs(last[0] - want) < 0.25 and now - last[1] < 300:
-            return    # wait for the write to show up before retrying
-        self._set_tank_target(want, "tank %s" % (
-            "%.1f" % tank if want > self.boost_normal else "-"))
-        live["boost_set"] = [want, now]
-        live["boost_active"] = True
+        if cur is not None and cur > self.boost_normal + TANK_TOL:
+            self.log("startup: %s is %.1f (normal %.1f) with no boost of"
+                     " ours on record - restoring"
+                     % (self.boost_entity, cur, self.boost_normal),
+                     level="WARNING")
+            self._event(None, "tank_unowned_boost", "%.1f" % cur)
+            st.update(owe=True, entity=self.boost_entity,
+                      normal=self.boost_normal)
+            self._tank_restore_dispatch(now, "startup unowned")
 
-    def _diff_normal_value(self):
-        n = self._bdiff.get("normal")
-        return self.diff_normal if n is None else n
+    def _tank_restore_dispatch(self, now, why):
+        """Send the normal target. The debt stays until _restore_step reads
+        it back."""
+        st = self._tb
+        if not st.get("restoring"):
+            st.update(restoring=True, restore_since=now, alerted=False)
+        st["set"] = [float(st["normal"]), now]
+        self._tb_save()
+        self._set_tank_target(st["entity"], float(st["normal"]),
+                              "restore (%s)" % why)
 
-    def _backup_diff(self, boost, now):
-        """Drive the ECO-0600 backup differential to the boost value (boost)
-        or back to normal. -> True once the entity confirms it. Writes are
-        retried every 5 min until the entity shows them."""
-        if not self.diff_entity:
-            return True
-        st = self._bdiff
-        if not boost and not st.get("active"):
-            return True
-        cur, _ = self._read(self.diff_entity)
-        if boost:
-            if not st.get("active"):
-                # Learn the normal value now - never while it's ours.
-                if (cur is not None
-                        and abs(cur - self.diff_boost) >= DIFF_TOL * 5):
-                    st["normal"] = cur
-                if self._diff_normal_value() >= self.diff_boost:
-                    return True    # already at least as wide: leave it
-            want = self.diff_boost
-        else:
-            want = self._diff_normal_value()
-        if cur is not None and abs(cur - want) < DIFF_TOL:
-            if not boost:
-                st.update(active=False, set=None, tries=0)
-                self._kv_set("boost_diff", st)
-                self._set_problem("backup_diff", False)
-                self._event(None, "backup_diff_restore",
-                            "confirmed %.1f" % cur)
-            elif not st.get("active") or st.get("set"):
-                # ours now (even if it already read the boost value)
-                st.update(active=True, set=None, tries=0)
-                self._kv_set("boost_diff", st)
-                self._event(None, "backup_diff_boost", "confirmed %.1f" % cur)
-            return True
+    def _restore_step(self, now):
+        st = self._tb
+        normal = float(st["normal"])
+        cur, _ = self._read(st["entity"])
+        if cur is not None and abs(cur - normal) < TANK_TOL:
+            self._event(None, "tank_restore", "confirmed %.1f" % cur)
+            self._tb = {"owe": False, "stage2_on": st.get("stage2_on")}
+            self._tb_save()
+            self._set_problem("tank_restore", False)
+            return
+        if now - float(st.get("restore_since") or now) >= self.restore_alert_s:
+            msg = self._restore_msg(st, cur)
+            if st.get("alerted"):
+                self._problems["tank_restore"] = msg
+            else:
+                self._set_problem("tank_restore", True, msg)
+                if "tank_restore" in self._problems:
+                    st["alerted"] = True
+                    self._tb_save()
         last = st.get("set")
-        if last and abs(last[0] - want) < DIFF_TOL and now - last[1] < 300:
-            return False    # wait for the write to show up
-        if last and abs(last[0] - want) < DIFF_TOL:
-            st["tries"] = st.get("tries", 0) + 1
-        else:
-            st["tries"] = 0
-        if not boost and st["tries"] >= 3:
-            self._set_problem(
-                "backup_diff", True,
-                "ECO-0600 backup differential is %s, can't restore it to %.1f"
-                % ("unavailable" if cur is None else "%.1f" % cur, want))
-        # active before the write: a crash right after still restores it
-        st.update(active=True, set=[want, now])
-        self._kv_set("boost_diff", st)
-        self._set_backup_diff(want, "boost" if boost else "restore")
-        return False
+        if (last and abs(last[0] - normal) < TANK_TOL
+                and now - last[1] < TANK_RETRY_S):
+            return    # wait for the write to show up
+        self._tank_restore_dispatch(now, "retry" if last and abs(
+            last[0] - normal) < TANK_TOL else "boost over")
 
-    def _set_backup_diff(self, value, why):
-        self.call_service("number/set_value", entity_id=self.diff_entity,
-                          value=round(value, 1))
-        self._event(None, "backup_diff", "%.1f (%s)" % (value, why))
+    def _track_stage2(self, now):
+        """-> 'on' / 'off' / None (unknown). Remembers when it came on:
+        HA's last_changed, or our own earlier sighting if that's older
+        (an HA restart moves last_changed forward)."""
+        st = self._tb
+        if not self.stage2_entity:
+            return None
+        s = self.get_state(self.stage2_entity, attribute="all") or {}
+        state = s.get("state")
+        if state == "off":
+            if st.get("stage2_on") is not None:
+                st["stage2_on"] = None
+                self._tb_save()
+            return "off"
+        if state != "on":
+            return None
+        lc = _parse_iso(s.get("last_changed"))
+        on = min(now, lc) if lc else now
+        old = st.get("stage2_on")
+        if old is not None and now - old < STAGE2_MAX_S:
+            on = min(on, old)
+        if on != old:
+            st["stage2_on"] = on
+            self._tb_save()
+        return "on"
 
-    def _set_tank_target(self, value, why):
-        self.call_service("number/set_value", entity_id=self.boost_entity,
+    def _boost_remaining(self, now, stage):
+        """-> seconds of boost left before it must be over (restore_margin
+        before the ECO-0600 backup lag can expire), or None if the stage or
+        the lag can't be read."""
+        if stage is None or not self.lag_entity:
+            return None
+        lag, _ = self._read(self.lag_entity)
+        if lag is None or lag <= 0:
+            return None
+        budget = lag * 60 - self.restore_margin_s
+        if stage == "off":
+            return budget
+        return self._tb["stage2_on"] + budget - now
+
+    def _tank_boost(self, now):
+        """Own path from _tick: raise the tank target while a capped slab
+        charge runs (within the backup-lag cap), restore it otherwise."""
+        st = self._tb
+        stage = self._track_stage2(now)
+        if st.get("restoring"):
+            self._restore_step(now)
+            return
+        want = None
+        live = self.live
+        if (self.boost_enabled and live and self._is_away()
+                and not self._backup_on() and self._in_window(now)
+                and any(zs["session"] and not zs["session"].get("probe")
+                        and zs.get("capped")
+                        for zs in live["zones"].values())):
+            left = self._boost_remaining(now, stage)
+            if left is not None and left > 0:
+                tank, age = self._read(self.boost_tank_entity)
+                if tank is not None and age is not None and age < 900:
+                    want = max(self.boost_normal,
+                               min(self.boost_temp, tank + self.boost_ahead))
+        if want is None or want <= self.boost_normal:
+            if st.get("owe"):
+                st.update(restoring=True, restore_since=now, alerted=False)
+                self._tb_save()
+                self._restore_step(now)
+            return
+        cur, _ = self._read(self.boost_entity)
+        if cur is not None and st.get("owe") and abs(cur - want) < (
+                TANK_TOL if want >= self.boost_temp else 1.0):
+            return    # close enough while stepping up
+        last = st.get("set")
+        if (st.get("owe") and last and abs(last[0] - want) < TANK_TOL
+                and now - last[1] < TANK_RETRY_S):
+            return    # wait for the write to show up
+        # intent first: a crash after the write still restores
+        st.update(owe=True, entity=self.boost_entity,
+                  normal=self.boost_normal, set=[want, now])
+        self._tb_save()
+        self._set_tank_target(self.boost_entity, want, "tank %s" % (
+            "-" if tank is None else "%.1f" % tank))
+
+    def _set_tank_target(self, entity, value, why):
+        self.call_service("number/set_value", entity_id=entity,
                           value=round(value, 1))
         self._event(None, "tank_target", "%.1f (%s)" % (value, why))
+
+    def _quiesced(self):
+        live = self.live or {"zones": {}}
+        return (not self._is_away()
+                and not any(s["session"] for s in live["zones"].values())
+                and not any(s["restore"] for s in live["zones"].values())
+                and not (self._tb or {}).get("owe"))
 
     def _supervise(self, z, zs, c, away, backup, now):
         name = z["name"]
@@ -2319,16 +2449,13 @@ class ThermalBattery(hass.Hass):
                if ts else None)
         # True once home mode has ended every session/probe, every restore
         # is confirmed and the tank target is back to normal: other apps
-        # (bdl_modes) wait for this before writing setpoints.
-        quiesced = (not self._is_away() and not charging
-                    and not any(s["restore"]
-                                for s in live["zones"].values())
-                    and not (self.boost_enabled
-                             and (live.get("boost_active")
-                                  or self._bdiff.get("active"))))
+        # (bdl_modes) wait for this before writing setpoints. A tank
+        # restore counts until it is read back, even with boost disabled.
+        quiesced = self._quiesced()
         self._pub(b + "/status/state", state)
         self._pub(b + "/status/attr", {
             "quiesced": quiesced,
+            "tank_restore_owed": bool((self._tb or {}).get("owe")),
             "cycle_id": live["cycle_id"], "partial": live.get("partial"),
             "plan_hdh": live.get("plan_hdh"),
             "plan_solar_kwh_m2": live.get("plan_solar"),

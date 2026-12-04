@@ -74,10 +74,13 @@ thermal_battery:
   # afterwards. The ECO-600 fires the backup when its backup lag runs out
   # with the 2nd HP stage still on and the tank short of target (every
   # backup start Nov 24 - Dec 4). So a boost must be over - normal target
-  # sent - restore_margin_min before that lag can expire, timed from the
-  # last tick the 2nd stage was seen off. The lag is read from the ECO-600
-  # each time (never written); no boost while the stage, its start or the
-  # lag can't be trusted. The app never touches the backup differential.
+  # sent - restore_margin_min before that lag can expire. The lag runs from
+  # the ECO's call of the second HP, timed from the moment both Arctic
+  # water pumps are on (hass-macon, local push) less stage_start_delay_min;
+  # the HBX stage relays only cross-check it (can make the start earlier).
+  # The lag is read from the ECO-600 each time (never written); no boost
+  # while the stage, its start or the lag can't be trusted. The app never
+  # touches the backup differential.
   tank_boost:
     enabled: true
     target_entity: number.aeco_1988_hot_tank_target_temperature
@@ -85,16 +88,29 @@ thermal_battery:
     normal: 27.8
     temp: 35.0
     max_ahead_c: 6.0
-    stage2_entity: binary_sensor.aeco_1988_hp_stage_2_running
+    # pump on = that unit is called (within ~30 s of the HBX relay);
+    # unit link must be on for a pump reading to count
+    stage_pumps:
+      - binary_sensor.mechanical_room_macon_heat_pump_controller_fcec_hp_1_water_pump
+      - binary_sensor.mechanical_room_macon_heat_pump_controller_e540_hp_2_water_pump
+    stage_links:
+      - binary_sensor.mechanical_room_macon_heat_pump_controller_fcec_hp_1_heat_pump_connected
+      - binary_sensor.mechanical_room_macon_heat_pump_controller_e540_hp_2_heat_pump_connected
+    stage_relays:             # HBX cross-check (per relay, not lead/lag)
+      - binary_sensor.aeco_1988_hp_stage_1_running
+      - binary_sensor.aeco_1988_hp_stage_2_running
+    stage_start_delay_min: 5  # ECO call may precede both pumps by this much
+    stage_off_confirm_s: 60   # shorter pumps-off spells keep the old start
+    stage_mismatch_s: 120     # relays on, pumps not, longer -> no boost
     lag_entity: number.aeco_1988_backup_lag_time
     restore_margin_min: 15    # restore sent this long before the lag expires
     # HBX cloud poll interval. Readings count only if the target's
-    # last_poll attribute is <= 2 polls old; one poll comes off the lag
-    # budget. Needs hass_hbxcontrols with the min/max/last_poll attributes
-    # (no boost without them).
+    # last_poll attribute is <= 2 polls old. Needs hass_hbxcontrols >= 2.7.0
+    # (min/max/last_poll attributes; no boost without them).
     hbx_poll_s: 60
-    # A restore is confirmed only by a normal read this long after the last
-    # write (HBX shows a written value for max(2 x scan, 120 s) before the
+    # A restore is confirmed only by a normal read from an HBX poll taken
+    # (last_poll) this long after the last write (HBX shows a written
+    # value for max(2 x scan, 120 s) before the
     # controller's own; BDL polls every 60 s). Keep >= 2 x scan + scan.
     restore_settle_min: 15
     restore_alert_min: 10     # alert (once): not normal 10 min in, or not

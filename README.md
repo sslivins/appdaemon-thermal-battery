@@ -55,52 +55,86 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
   capped zone is charging, on home mode, backup, window end, reload, or
   when anything it depends on can't be read. Higher raises go out at most
   once per 5 min; a lower request (the tank fell) and every restore go out
-  at once. Events: `tank_target`, `tank_restore`, `tank_unowned_boost`.
+  at once. Events: `tank_target`, `tank_restore`, `tank_unowned_boost`,
+  `tank_protect`.
   - *HBX integration dependency.* The HBX service writes the hot-tank MIN
     and then the MAX setting (two calls), and the target entity shows the
     controller's computed target, which could hide a split pair. The app
-    needs `hass_hbxcontrols` with the `hot_tank_min_temp`,
-    `hot_tank_max_temp` and `last_poll` attributes on the target entity.
-    A value counts as read back only when the target, MIN and MAX all
-    show it on a fresh poll (`last_poll` no older than 2 x `hbx_poll_s`).
-    With an older integration (no attributes) there is no boost; a restore
-    that is owed still confirms on the target alone.
-  - *Lag cap.* The ECO-600 fires the electric backup when its backup lag
-    (`lag_entity`, in min, read each time, never written) runs out with
-    the 2nd HP stage on and the tank short of target. A 2nd-stage run is
-    timed from the last fresh HBX poll (`last_poll`) at which the stage
-    (`stage2_entity`) was seen off (HA's `last_changed` is not used). An
-    "off" from a stale feed (HA's cache can sit unchanged when polls
-    stop) doesn't count, and with no fresh poll there's no boost. The
-    budget only resets when the app sees it off, and one HBX poll
-    (`hbx_poll_s`) is taken off it for the stage reading's own lag. If the app's first sight of the stage is "on" with no earlier
-    off on record, the start is unknown and there's no boost. The last off
-    is persisted every 5 min, so after a restart it's a lower bound.
-    Boost ends while more than `restore_margin_min` (15) + one tick is
-    left, and doesn't start inside that. No boost (and a running one is
-    restored) when the stage, its start or the lag (non-numeric, <= 0,
-    infinite or not in min) can't be trusted.
-  - *Guarantee.* With the app running, the first restore is sent at least
-    `restore_margin_min` before the earliest moment the lag can expire, and
-    it's re-sent every 5 min while the target doesn't read normal (3 sends
-    within the 15 min). The HBX poll delay is already taken off the
-    budget. What the app can't see is how stale the HBX cloud data is
-    relative to the ECO-600 itself. If the app or AppDaemon is down,
+    needs `hass_hbxcontrols` >= 2.7.0, which puts `hot_tank_min_temp`,
+    `hot_tank_max_temp` and `last_poll` on the target entity. A value
+    counts as read back only when the target, MIN and MAX all show it on a
+    current poll (`last_poll` no older than 2 x `hbx_poll_s`). Boost needs
+    all three readable and finite, and the backup entity explicitly `off`
+    (unavailable is not off).
+  - *Stage timing.* The ECO-600 fires the electric backup when its backup
+    lag (`lag_entity`, in min, read each time, never written) runs out
+    with the 2nd HP stage on and the tank short of target. The lag runs
+    from the ECO's call of the second HP (5 of 5 backup starts Nov 28 -
+    Dec 4 came 30.0 min after the second HBX relay). The HBX cloud feed
+    can't time that: `last_poll` is a cloud heartbeat, not proof the stage
+    data is current. So the stage is timed from the Arctic units' own
+    water pumps (`stage_pumps`, hass-macon, local push ~1 Hz): a called
+    unit's pump starts within ~30 s of its relay (122 of 124 calls over 10 days), the
+    compressor can take 2 min and cycles mid-call, so it isn't used. Both
+    pumps on = 2nd stage on. The Macon doesn't expose the ECO's call input
+    itself, so `stage_start_delay_min` (5) is taken off the budget for the
+    pump following the call.
+    - Only observations count: a `state_changed` event (its old and new
+      value, at HA's `last_changed`), or a read at startup. AppDaemon 4.5
+      stops the app when its HA link fails and re-initializes it once HA's
+      states are reloaded. In between (`plugin_stopped`), or while a unit
+      link (`stage_links`) is off or a pump isn't on/off, the stage is
+      unknown.
+    - The start of a both-on spell is the last not-both observation before
+      it, a lower bound: gaps only make it earlier. A not-both spell
+      shorter than `stage_off_confirm_s` (60) keeps the previous start.
+      If the app never saw the stage start (first sight is both on, no
+      earlier record), there's no boost until it has. The tracking is
+      persisted (kv `tank_boost.s2`).
+    - The HBX relays (`stage_relays`) cross-check it: both on -> start =
+      min(pump start, second relay's `last_changed` - one poll). Relays
+      both on while the pumps aren't for over `stage_mismatch_s` (120), or
+      relays unreadable -> no boost.
+    - Budget: stage on, `start - delay + lag - now`; off, `lag - delay`.
+      Boost ends while more than `restore_margin_min` (15) + one tick is
+      left, and doesn't start inside that. No boost (and a running one is
+      restored) when the stage, its start or the lag (non-numeric, <= 0,
+      infinite or not in min) can't be trusted.
+  - *Guarantee.* With the app and AppDaemon's HA link running, the first
+    restore is sent at least `restore_margin_min` before the earliest
+    moment the lag can expire (pump timing, less 5 min for the call), and
+    re-sent every 5 min while it doesn't read normal (3 sends within the
+    15 min). What the app can't see: hass-macon holding a stale pump state
+    without going unavailable (its websocket heartbeat is 45 s), or the
+    HBX cloud's delay applying a write. If the app or AppDaemon is down,
     nothing is sent until it starts.
+  - *Protective restore.* While a boost is out, each tick checks what the
+    ECO reports, not what was asked: a target more than `max_ahead_c` +
+    0.5 C above the tank, or - on a poll taken after the optimistic
+    display of the last write - MIN != MAX or anything above the last
+    value asked (an earlier, higher raise landing late). Any of them
+    restores at once, bypassing the raise throttle (`tank_protect`).
   - *Restore.* Every restore sends `normal`, whatever the target reads (a
     raise still in flight may land later). The HBX integration shows a
     written value at once and for max(2 x scan interval, 120 s), then the
-    controller's own value, so the debt clears only on a normal read
-    `restore_settle_min` (15) after the last write of either kind; a
-    non-normal read re-sends every 5 min. The tank path is its own
-    callback, registered first at start, and runs before (and apart from)
-    every other check, so a failed read or a zone crash can't block it.
+    controller's own value, so the debt clears only when a poll *taken*
+    `restore_settle_min` (15) after the last write of either kind (its
+    `last_poll`, not when the app looks) shows target, MIN and MAX at
+    normal; a non-normal read re-sends every 5 min. A debt from a raise
+    of ours (`verify: pair`) can only be cleared that way: if the
+    integration is rolled back to one without MIN/MAX, the app keeps
+    re-sending and alerts, and an operator has to hand it off (runbook).
+    Only legacy debts (pre-kv, or found on an old integration) confirm on
+    the target alone. The tank path is its own callback, registered first
+    at start, and runs before (and apart from) every other check, so a
+    failed read or a zone crash can't block it.
   - *Restore debt.* Kv `tank_boost` records the debt (entity, normal value,
     last raise) before every raise, so a crash, reload, config change or
     disabled boost still restores it. At startup, before any other work,
     an owed restore is re-sent. With boost enabled and no debt, a target
     above `normal` with no record of ours is restored and logged
-    (`tank_unowned_boost`); until the target can be read that check stays
+    (`tank_unowned_boost`); until a current poll with target, MIN and MAX
+    can be read (target alone on an old integration) that check stays
     pending, boost is blocked and `quiesced` is false. The debt is saved
     before the unowned value is logged; if it can't be saved, the check
     stays pending. `terminate` sends the restore but keeps the debt for

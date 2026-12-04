@@ -23,12 +23,18 @@ with patch.dict(sys.modules, {
 
 TARGET = "number.aeco_1988_hot_tank_target_temperature"
 TANK = "sensor.aeco_1988_tank_temperature"
-STAGE2 = "binary_sensor.aeco_1988_hp_stage_2_running"
+R1 = "binary_sensor.aeco_1988_hp_stage_1_running"
+R2 = "binary_sensor.aeco_1988_hp_stage_2_running"
+MAC = "binary_sensor.mechanical_room_macon_heat_pump_controller_"
+P1, P2 = MAC + "fcec_hp_1_water_pump", MAC + "e540_hp_2_water_pump"
+L1, L2 = (MAC + "fcec_hp_1_heat_pump_connected",
+          MAC + "e540_hp_2_heat_pump_connected")
 LAG = "number.aeco_1988_backup_lag_time"
 DIFF = "number.aeco_1988_backup_differential"
 AWAY = "input_boolean.away"
 BACKUP = "binary_sensor.aeco_1988_backup_running"
 T0 = 1_800_000_000.0     # fixed clock origin: no wall-clock in these tests
+DELAY = 300              # stage_start_delay_min, production default
 
 
 def iso(ts):
@@ -46,14 +52,23 @@ class FakeHA:
     integration does); the entity's state is the controller's computed
     target (`computed` = which setting it follows) and its attributes
     carry both settings plus the integration's last successful poll
-    (every `poll` s, frozen at `stall` when the feed stalls). `partial`:
-    MIN is sent, MAX fails (no optimistic display). `no_mm`: an older
-    integration without the attributes."""
+    (every `poll` s, frozen at `stall` when the feed stalls). With
+    `snapshot`, the target shows the controller as of that poll (a
+    landing after it isn't visible until the next poll). `partial`: MIN
+    is sent, MAX fails (no optimistic display). `no_mm`: an older
+    integration without the attributes.
+
+    State changes record last_changed and fire listen_state callbacks
+    (queued while `hold`, delivered by flush())."""
 
     def __init__(self):
         self.now = T0
         self.real = {}       # entity -> controller/HA value
         self.attrs = {}
+        self.lc = {}         # entity -> last_changed
+        self.listeners = {}
+        self.hold = False
+        self.queue = []
         self.override = {}   # entity -> (value, until)
         self.pending = []    # (land_at, seq, entity, value[, part])
         self.calls = []
@@ -66,24 +81,47 @@ class FakeHA:
         self.computed = "max"
         self.partial = False
         self.no_mm = False
+        self.snapshot = False
         self.poll = 60
         self.stall = None
         self._seq = 0
 
+    def _changed(self, entity, old, new):
+        if old == new:
+            return
+        self.lc[entity] = self.now
+        for cb in self.listeners.get(entity, []):
+            if self.hold:
+                self.queue.append((cb, entity, old, new))
+            else:
+                cb(entity, "state", old, new, {})
+
+    def flush(self):
+        q, self.queue = self.queue, []
+        for cb, e, old, new in q:
+            cb(e, "state", old, new, {})
+
+    def listen_state(self, cb, entity, **kw):
+        self.listeners.setdefault(entity, []).append(cb)
+
     def set(self, entity, value, **attrs):
+        old = self.real.get(entity)
         self.real[entity] = str(value)
         self.override.pop(entity, None)
         self.attrs[entity] = attrs
         if entity == TARGET:
             self.mm = {"min": str(value), "max": str(value)}
+        self._changed(entity, old, str(value))
 
     def set_mm(self, lo, hi):
-        self.mm = {"min": str(lo), "max": str(hi)}
+        self.mm = {"min": None if lo is None else str(lo),
+                   "max": None if hi is None else str(hi)}
         self.real[TARGET] = self.mm[self.computed]
         self.override.pop(TARGET, None)
 
     def drop(self, entity):
-        self.real.pop(entity, None)
+        old = self.real.pop(entity, None)
+        self._changed(entity, old, None)
 
     def poll_ts(self):
         if self.stall is not None:
@@ -91,7 +129,8 @@ class FakeHA:
         return T0 + (self.now - T0) // self.poll * self.poll
 
     def _land(self):
-        due = sorted(p for p in self.pending if p[0] <= self.now)
+        cut = self.poll_ts() if self.snapshot else self.now
+        due = sorted(p for p in self.pending if p[0] <= cut)
         for p in due:
             self.pending.remove(p)
             e, v = p[2], str(p[3])
@@ -117,6 +156,7 @@ class FakeHA:
         if v is None:
             return None
         s = {"state": v, "last_reported": iso(self.now),
+             "last_changed": iso(self.lc.get(entity, T0 - 86400)),
              "attributes": dict(self.attrs.get(entity, {}))}
         if entity == TARGET:
             o = self.override.get(TARGET)
@@ -168,8 +208,9 @@ class FakeHA:
 
 def eco_ha():
     ha = FakeHA()
-    for e, v in ((TARGET, 27.8), (TANK, 30.0), (STAGE2, "off"),
-                 (DIFF, 8.0), (AWAY, "on"), (BACKUP, "off")):
+    for e, v in ((TARGET, 27.8), (TANK, 30.0), (DIFF, 8.0), (AWAY, "on"),
+                 (BACKUP, "off"), (P1, "off"), (P2, "off"), (L1, "on"),
+                 (L2, "on"), (R1, "off"), (R2, "off")):
         ha.set(e, v)
     ha.set(LAG, 60, unit_of_measurement="min")
     return ha
@@ -179,10 +220,15 @@ def wire(app, ha):
     app._time = lambda: ha.now
     app.get_state = ha.get_state
     app.call_service = ha.call_service
+    app.listen_state = ha.listen_state
     app.log = Mock()
     app.run_every = Mock()
     app.run_daily = Mock()
     app.listen_event = Mock()
+
+
+STAGE_CFG = {"stage_pumps": [P1, P2], "stage_links": [L1, L2],
+             "stage_relays": [R1, R2]}
 
 
 def db_app(ha=None, db=None):
@@ -196,10 +242,14 @@ def db_app(ha=None, db=None):
     app.boost_enabled = True
     app.boost_entity, app.boost_tank_entity = TARGET, TANK
     app.boost_temp, app.boost_normal, app.boost_ahead = 35.0, 27.8, 6.0
-    app.stage2_entity, app.lag_entity = STAGE2, LAG
+    app.stage_pumps, app.stage_links = [P1, P2], [L1, L2]
+    app.stage_relays = [R1, R2]
+    app.stage_delay_s, app.stage_off_confirm_s = float(DELAY), 60.0
+    app.stage_mismatch_s = 120.0
+    app.lag_entity = LAG
     app.restore_margin_s, app.restore_alert_s = 900.0, 600.0
     app.restore_settle_s, app.tick_s = 900.0, 30
-    app.hbx_poll_s = 60.0
+    app.hbx_poll_s, app.hbx_ttl_s = 60.0, 120.0
     app.problem_confirm_s, app.startup_grace_s = 120.0, 300.0
     app._t_start = T0 - 3600
     app.notify_services, app.remote_notify = [], []
@@ -212,6 +262,8 @@ def db_app(ha=None, db=None):
     if ha is not None:
         wire(app, ha)
     app._tb = app._tb_load()
+    if ha is not None:
+        app._stage_listen()
     return app
 
 
@@ -237,10 +289,27 @@ class Base(unittest.TestCase):
     def target(self):
         return float(self.ha.shown(TARGET))
 
+    def pumps(self, t, on=True, relays=False):
+        """Both Arctic pumps (and optionally the HBX relays) at T0 + t."""
+        self.ha.now = T0 + t
+        v = "on" if on else "off"
+        self.ha.set(P1, v)
+        self.ha.set(P2, v)
+        if relays:
+            self.ha.set(R1, v)
+            self.ha.set(R2, v)
+
+    def reload(self):
+        """A new app instance on the same DB (old listeners gone)."""
+        self.ha.listeners.clear()
+        self.app = db_app(self.ha, db=self.app._db)
+        return self.app
+
 
 class TankBoostCapTests(Base):
     """Boost only while its restore can be sent restore_margin before the
-    ECO-0600's backup lag can run out."""
+    ECO-0600's backup lag can run out. Stage-2 start = both Arctic pumps
+    on (last not-both observation), less the 5-min call delay."""
 
     def test_boost_raises_and_persists_intent_first(self):
         seen = []
@@ -254,87 +323,138 @@ class TankBoostCapTests(Base):
         self.assertEqual(self.ha.writes, [(TARGET, 35.0)])  # 30 + 6, capped
         self.assertTrue(seen[0]["owe"])
         self.assertEqual(seen[0]["raise"], [35.0, T0])
-        self.assertEqual((seen[0]["entity"], seen[0]["normal"]),
-                         (TARGET, 27.8))
+        self.assertEqual((seen[0]["entity"], seen[0]["normal"],
+                          seen[0]["verify"]), (TARGET, 27.8, "pair"))
 
     def test_restore_sent_restore_margin_before_lag_expiry(self):
-        self.tick(0)                       # stage seen off at 0
-        self.ha.set(STAGE2, "on")
-        self.tick(30)                      # on since the last off: 0
-        self.assertEqual(self.app._tb["s2"]["on"], T0)
-        # budget: lag - one HBX poll (the stage may have come on just
-        # after the poll that saw it off)
-        self.tick(3600 - 60 - 931)         # 931 s left: boost holds
+        self.tick(0)
+        self.pumps(100)                    # both on at 100
+        self.assertEqual(self.app._tb["s2"]["since"], T0 + 100)
+        # expiry at 100 - 300 + 3600 = 3400; restore at <= 3400 - 930
+        self.tick(2469)
         self.assertEqual(self.ha.writes, [(TARGET, 35.0)])
-        self.tick(3600 - 60 - 930)         # margin + one tick left
+        self.tick(2470)
         self.assertEqual(self.ha.writes[-1], (TARGET, 27.8))
         self.assertTrue(self.app._tb["restoring"])
 
     def test_guarantee_with_30s_ticks(self):
         """Ticking every 30 s, the restore goes out >= restore_margin
-        before the lag can expire, and 3 sends fit inside the margin."""
+        before the earliest the lag can expire (the ECO's call up to 5 min
+        before both pumps), and 3 sends fit inside the margin."""
         self.tick(0)
         self.ha.delay = None               # ECO never takes the restore
-        self.ha.set(STAGE2, "on")
-        self.run_to(30, 3600)
+        self.pumps(90)
+        self.run_to(90, 3600)
+        expiry = 90 - DELAY + 3600
         sends = self.ha.write_times(27.8)
-        self.assertLessEqual(sends[0], 3600 - 900)
-        self.assertGreaterEqual(len([s for s in sends if s < 3600]), 3)
+        self.assertLessEqual(sends[0], expiry - 900)
+        self.assertGreaterEqual(len([s for s in sends if s < expiry]), 3)
+
+    def test_off_budget_is_lag_less_call_delay(self):
+        self.tick(0)
+        self.assertEqual(self.app._lag_left(T0, self.app._stage(T0)),
+                         3600 - DELAY)
 
     def test_no_trusted_stage_start_means_no_boost(self):
-        self.ha.set(STAGE2, "on")          # first sight is on: start unknown
+        ha = eco_ha()
+        ha.set(P1, "on")
+        ha.set(P2, "on")                   # first sight is both on
+        self.ha, self.app = ha, db_app(ha)
         self.run_to(0, 600)
         self.assertEqual(self.ha.writes, [])
-
-    def test_budget_resets_only_on_observed_off(self):
-        self.tick(0)
-        self.ha.set(STAGE2, "on")
-        self.run_to(30, 2670)              # restore at 2670
-        self.run_to(2700, 3570)            # confirmed 900 s after it
-        self.assertFalse(kv(self.app)["owe"])
-        n = len(self.ha.writes)
-        # unavailable then on again (HA restart, new last_changed): no reset
-        self.ha.set(STAGE2, "unavailable")
-        self.tick(3600)
-        self.ha.set(STAGE2, "on")
-        self.run_to(3630, 3900)
-        self.assertEqual(len(self.ha.writes), n)
-        self.ha.set(STAGE2, "off")         # observed off: a full lag again
-        self.tick(3930)
-        self.assertEqual(self.ha.writes[-1], (TARGET, 35.0))
-
-    def test_restart_uses_last_persisted_off_as_lower_bound(self):
-        self.run_to(0, 600, 300)           # off seen, persisted every 5 min
-        self.assertEqual(kv(self.app)["s2"]["off_seen"], T0 + 600)
-        app = db_app(self.ha, db=self.app._db)    # reload, no memory
-        self.app = app
-        self.ha.set(STAGE2, "on")
-        self.tick(700)
-        self.assertEqual(app._tb["s2"]["on"], T0 + 600)
-        self.assertEqual(app._lag_left(T0 + 700, "on"), 3600 - 60 - 100)
+        self.assertIsNone(self.app._stage(self.ha.now))
+        self.pumps(630, on=False)          # observed off ...
+        self.pumps(720)                    # ... long enough: a real start
+        self.tick(720)
         self.assertEqual(self.ha.writes, [(TARGET, 35.0)])
-        self.assertFalse(app._tb.get("restoring"))
+        self.assertEqual(self.app._tb["s2"]["since"], T0 + 720)
 
-    def test_restart_with_old_off_record_gives_no_fresh_budget(self):
-        self.tick(0)                       # off at 0, then 1 h of no ticks
-        app = db_app(self.ha, db=self.app._db)
-        self.app = app
-        self.ha.set(STAGE2, "on")
-        self.tick(3000)                    # on since <= 0: 600 s left
-        self.assertEqual(self.ha.writes, [(TARGET, 35.0), (TARGET, 27.8)])
+    def test_blip_keeps_start_and_gaps_only_make_it_earlier(self):
+        self.tick(0)
+        self.pumps(100)
+        self.pumps(1000, on=False)         # 30 s blip: same stage run
+        self.pumps(1030)
+        self.assertEqual(self.app._tb["s2"]["since"], T0 + 100)
+        self.ha.set(P1, "unavailable")     # unit link lost, comes back on
+        self.ha.now = T0 + 1100
+        self.ha.set(P1, "on")
+        self.assertEqual(self.app._tb["s2"]["since"], T0 + 100)
+        self.pumps(1200, on=False)         # a real off (>= 60 s)
+        self.pumps(1300)
+        self.assertEqual(self.app._tb["s2"]["since"], T0 + 1300)
+
+    def test_one_pump_cycling_is_not_stage_2(self):
+        self.tick(0)
+        self.ha.now = T0 + 100
+        self.ha.set(P1, "on")
+        self.run_to(100, 2000)
+        self.assertEqual(self.app._stage(self.ha.now), ("off", None))
+        self.assertEqual(self.ha.writes, [(TARGET, 35.0)])
+
+    def test_restart_with_stage_running_keeps_persisted_start(self):
+        self.tick(0)
+        self.pumps(600)
+        app = self.reload()                # reload, no memory
+        self.ha.now = T0 + 700
+        self.assertEqual(app._tb["s2"]["since"], T0 + 600)
+        self.assertEqual(app._lag_left(T0 + 700, app._stage(T0 + 700)),
+                         600 - DELAY + 3600 - 700)
+
+    def test_stage_started_while_app_down_uses_last_not_both_seen(self):
+        self.ha.now = T0 + 200
+        self.ha.set(P1, "on")              # last not-both seen at 200
+        self.ha.listeners.clear()          # app down
+        self.ha.now = T0 + 500
+        self.ha.set(P2, "on")              # unseen: really started at 500
+        self.ha.now = T0 + 3000
+        app = self.reload()
+        self.assertEqual(app._tb["s2"]["since"], T0 + 200)
+        self.tick(3000)                    # 200 - 300 + 3600 - 3000 < 930
+        self.assertEqual(self.ha.writes, [])
+
+    def test_late_callback_dated_by_last_changed(self):
+        self.tick(0)
+        self.ha.hold = True
+        self.pumps(100)
+        self.ha.now = T0 + 160             # AppDaemon delivers 60 s late
+        self.ha.flush()
+        self.assertEqual(self.app._tb["s2"]["since"], T0 + 100)
+
+    def test_ha_link_gap_pauses_tracking_and_start_stays_a_lower_bound(
+            self):
+        self.tick(0)
+        self.ha.now = T0 + 100
+        self.ha.set(P1, "on")              # last not-both seen at 100
+        self.app._on_plugin("plugin_stopped", {}, {})
+        self.tick(130)                     # link down: stage unknown
+        self.assertEqual(self.ha.writes[-1], (TARGET, 27.8))
+        self.ha.listeners.clear()          # no events while down
+        self.ha.now = T0 + 900
+        self.ha.set(P2, "on")              # started during the gap
+        self.ha.now = T0 + 1200
+        self.app._on_plugin("plugin_started", {}, {})
+        self.assertEqual(self.app._stage(T0 + 1200), ("on", T0 + 100))
+        # a fresh instance (AppDaemon re-initializes after the link) too
+        app = self.reload()
+        self.assertEqual(app._tb["s2"]["since"], T0 + 100)
 
     def test_lag_read_each_time(self):
         self.tick(0)
-        self.ha.set(STAGE2, "on")
-        self.tick(60)
+        self.pumps(60)
         self.ha.set(LAG, 16, unit_of_measurement="min")
-        self.tick(90)                      # 960 - 90 = 870 left
+        self.tick(90)                      # 60 - 300 + 960 - 90 = 630 left
         self.assertEqual(self.ha.writes[-1], (TARGET, 27.8))
 
-    def test_untrusted_stage_or_lag_means_no_boost(self):
-        cases = (lambda: self.ha.set(STAGE2, "unavailable"),
-                 lambda: self.ha.drop(STAGE2),
-                 lambda: self.ha.fail.add(STAGE2),
+    def test_untrusted_stage_lag_or_readiness_means_no_boost(self):
+        cases = (lambda: self.ha.set(P1, "unavailable"),
+                 lambda: self.ha.drop(P2),
+                 lambda: self.ha.fail.add(P1),
+                 lambda: self.ha.set(L2, "off"),
+                 lambda: self.ha.set(L1, "unavailable"),
+                 lambda: self.ha.set(R1, "unavailable"),
+                 lambda: self.ha.drop(R2),
+                 lambda: self.app._on_plugin("plugin_stopped", {}, {}),
+                 lambda: setattr(self.app, "stage_pumps", []),
                  lambda: self.ha.set(LAG, "unknown",
                                      unit_of_measurement="min"),
                  lambda: self.ha.set(LAG, 0, unit_of_measurement="min"),
@@ -346,7 +466,13 @@ class TankBoostCapTests(Base):
                  lambda: self.ha.drop(LAG),
                  lambda: self.ha.fail.add(LAG),
                  lambda: self.ha.fail.add(AWAY),
-                 lambda: setattr(self.app, "stage2_entity", None),
+                 lambda: self.ha.set(BACKUP, "unavailable"),
+                 lambda: self.ha.drop(BACKUP),
+                 lambda: setattr(self.app, "backup_entity", None),
+                 lambda: self.ha.set_mm(None, 27.8),
+                 lambda: self.ha.set_mm(27.8, None),
+                 lambda: self.ha.set_mm("nan", "nan"),
+                 lambda: self.ha.set(TARGET, "unknown"),
                  lambda: setattr(self.app, "lag_entity", None))
         for i, setup in enumerate(cases):
             with self.subTest(case=i):
@@ -359,7 +485,7 @@ class TankBoostCapTests(Base):
                 self.setUp()
                 self.tick(0)
                 setup()
-                self.tick(30)
+                self.tick(200)             # after the optimistic display
                 self.assertEqual(self.ha.writes[-1], (TARGET, 27.8))
 
     def test_every_end_path_restores(self):
@@ -374,18 +500,49 @@ class TankBoostCapTests(Base):
                 self.setUp()
                 self.tick(0)
                 end()
-                self.run_to(30, 960)
+                self.run_to(30, 990)
                 self.assertEqual(self.ha.writes,
                                  [(TARGET, 35.0), (TARGET, 27.8)])
                 self.assertFalse(kv(self.app)["owe"])
 
     def test_app_never_writes_backup_differential_or_lag(self):
         self.tick(0)
-        self.ha.set(STAGE2, "on")
-        self.run_to(30, 3600, 60)
+        self.pumps(60, relays=True)
+        self.run_to(60, 3600, 60)
         self.ha.set(AWAY, "off")
         self.run_to(3660, 5000, 60)
         self.assertEqual({e for e, _ in self.ha.writes}, {TARGET})
+
+
+class HbxCrossCheckTests(Base):
+    """The HBX relays can only make the start earlier, or stop a boost."""
+
+    def test_relays_earlier_than_pumps_move_the_start_back(self):
+        self.tick(0)
+        self.ha.now = T0 + 400
+        self.ha.set(R1, "on")
+        self.ha.set(R2, "on")              # cloud saw the call at 400
+        self.pumps(450)                    # pumps follow
+        self.assertEqual(self.app._stage(T0 + 450), ("on", T0 + 400 - 60))
+
+    def test_relays_on_pumps_not_for_too_long_means_no_boost(self):
+        self.tick(0)
+        self.ha.now = T0 + 100
+        self.ha.set(R1, "on")
+        self.ha.set(R2, "on")              # pumps stale/absent
+        self.run_to(100, 210)
+        self.assertEqual(self.ha.writes, [(TARGET, 35.0)])
+        self.tick(240)                     # > 120 s of disagreement
+        self.assertEqual(self.ha.writes[-1], (TARGET, 27.8))
+
+    def test_relay_time_in_future_or_unparseable_means_no_boost(self):
+        self.ha.now = T0 + 100
+        self.ha.set(R1, "on")
+        self.ha.set(R2, "on")
+        self.ha.lc[R2] = T0 + 1000
+        self.pumps(150)
+        self.tick(150)
+        self.assertEqual(self.ha.writes, [])
 
 
 class RestoreSafetyTests(Base):
@@ -467,6 +624,8 @@ class RestoreSafetyTests(Base):
         self.tick(900)
         self.assertTrue(kv(self.app)["owe"])        # settle not over
         self.tick(930)
+        self.assertTrue(kv(self.app)["owe"])        # poll at 900 < 930
+        self.tick(960)                              # poll at 960 >= 930
         self.assertFalse(kv(self.app)["owe"])
         self.assertFalse(self.app._tank_settling())
         self.assertTrue(self.app._quiesced())
@@ -510,7 +669,7 @@ class RestoreSafetyTests(Base):
 
     def test_restore_independent_of_stage_and_eligibility_reads(self):
         self.tick(0)
-        self.ha.fail.update({STAGE2, LAG, AWAY, BACKUP, TANK})
+        self.ha.fail.update({P1, P2, R1, R2, LAG, AWAY, BACKUP, TANK})
         self.tick(30)
         self.assertEqual(self.ha.writes[-1], (TARGET, 27.8))
         self.run_to(60, 960)
@@ -634,20 +793,34 @@ class UnownedCheckTests(Base):
 
 class FallingTankTests(Base):
     def test_lower_request_is_sent_at_once(self):
-        """Raised to 35, then the tank falls: the lower target goes out
-        on the next tick, not after the 5-min raise throttle."""
-        self.tick(0)                           # tank 30 -> 35
-        for t, tank in ((60, 25.0), (90, 24.0), (120, 24.0)):
+        """Raised, then the tank falls: the lower target goes out on the
+        next tick, not after the 5-min raise throttle."""
+        self.ha.set(TANK, 28.0)
+        self.tick(0)                           # 28 + 6 = 34
+        for t, tank in ((60, 27.6), (90, 27.2), (120, 27.2)):
             self.ha.set(TANK, tank)
             self.tick(t)
             self.assertLessEqual(self.target() - tank, 6.0 + 0.05)
         self.assertEqual(self.ha.writes,
-                         [(TARGET, 35.0), (TARGET, 31.0), (TARGET, 30.0)])
-        self.ha.set(TANK, 26.0)                # rising again: throttled
+                         [(TARGET, 34.0), (TARGET, 33.6), (TARGET, 33.2)])
+        self.ha.set(TANK, 28.5)                # rising again: throttled
         self.run_to(150, 360)
-        self.assertEqual(self.ha.writes[-1], (TARGET, 30.0))
+        self.assertEqual(self.ha.writes[-1], (TARGET, 33.2))
         self.tick(390)                         # 300 s after the last raise
-        self.assertEqual(self.ha.writes[-1], (TARGET, 32.0))
+        self.assertEqual(self.ha.writes[-1], (TARGET, 34.5))
+
+    def test_fast_fall_beyond_max_ahead_restores_at_once(self):
+        """The reviewer's case: raised to 35, the tank falls to 25 - a
+        10 C gap against the 8 C backup differential: restore, not a
+        throttled or stepped correction."""
+        self.tick(0)
+        self.ha.set(TANK, 25.0)
+        self.tick(30)
+        self.assertEqual(self.ha.writes, [(TARGET, 35.0), (TARGET, 27.8)])
+        self.assertTrue(self.app._tb["restoring"])
+        ev = self.app._db.execute("SELECT detail FROM events WHERE"
+                                  " event='tank_protect'").fetchall()
+        self.assertEqual(len(ev), 1)
 
     def test_falling_below_normal_plus_tolerance_restores(self):
         self.tick(0)
@@ -658,38 +831,6 @@ class FallingTankTests(Base):
 
 
 class HbxFreshnessTests(Base):
-    def test_stalled_feed_does_not_advance_stage_off(self):
-        """HA keeps showing 'off' from a stalled feed for 30 min; the
-        stage really came on early. When the feed returns showing 'on',
-        the run is timed from the last off seen on a current poll."""
-        self.tick(0)                           # off on poll T0
-        self.ha.stall = T0                     # feed stops after T0
-        self.run_to(30, 1800)
-        self.assertEqual(self.app._tb["s2"]["off_seen"], T0)
-        # stale feed: boost ends at the first stale tick (> 2 polls old),
-        # the restore can't be verified so it is re-sent, nothing raised
-        self.assertEqual(self.ha.writes[0], (TARGET, 35.0))
-        self.assertEqual({v for _, v in self.ha.writes[1:]}, {27.8})
-        self.assertEqual(self.ha.write_times(27.8)[0], 150)
-        self.assertTrue(kv(self.app)["owe"])
-        self.ha.stall = None
-        self.ha.set(STAGE2, "on")
-        self.tick(1830)
-        self.assertEqual(self.app._tb["s2"]["on"], T0)
-        self.assertEqual(self.app._lag_left(T0 + 1830, "on"),
-                         3600 - 60 - 1830)
-
-    def test_missed_ticks_keep_the_last_fresh_off(self):
-        self.tick(0)
-        self.ha.set(STAGE2, "on")              # no ticks for 45 min
-        self.tick(2700)                        # 3540 - 2700 = 840 left
-        self.assertEqual(self.app._tb["s2"]["on"], T0)
-        self.assertEqual(self.ha.writes[-1], (TARGET, 27.8))
-
-    def test_off_is_dated_by_the_poll_not_the_tick(self):
-        self.tick(119)                         # poll at 60
-        self.assertEqual(self.app._tb["s2"]["off_seen"], T0 + 60)
-
     def test_no_boost_without_a_current_poll_or_min_max(self):
         for setup in (lambda: setattr(self.ha, "stall", T0 - 121),
                       lambda: setattr(self.ha, "no_mm", True),
@@ -773,6 +914,148 @@ class UnownedIntentTests(Base):
         self.assertEqual({v for _, v in self.ha.writes}, {27.8})
 
 
+class SettleSampleTimeTests(Base):
+    """The debt clears only on a poll *taken* restore_settle after the
+    last write (last_poll), never on a cached earlier sample."""
+
+    def test_cached_normal_poll_then_late_raise_does_not_clear(self):
+        """Restore at 30 (deadline 930); the poll at 840 reads normal;
+        a delayed raise lands at 890; the check at 930 sees only the
+        840 sample."""
+        self.ha.snapshot, self.ha.poll = True, 120   # polls 840, 960
+        self.ha.delay = None
+        self.tick(0)                           # raise in flight
+        self.ha.delay = 0
+        self.ha.set(AWAY, "off")
+        self.tick(30)                          # restore: deadline 930
+        self.ha.pending.append((T0 + 890, 0, TARGET, 35.0))
+        self.run_to(60, 930)
+        self.assertEqual(self.ha.poll_ts(), T0 + 840)
+        self.assertEqual(self.target(), 27.8)  # looks restored
+        self.assertTrue(kv(self.app)["owe"])
+        self.tick(960)                         # 960 poll shows 35: re-send
+        self.assertTrue(kv(self.app)["owe"])
+        self.assertEqual(self.ha.write_times(27.8), [30, 960])
+        cleared = None
+        for t in range(990, 3000, 30):
+            self.tick(t)
+            if not kv(self.app)["owe"]:
+                cleared = t
+                break
+        self.assertIsNotNone(cleared)
+        self.assertGreaterEqual(self.ha.poll_ts() - T0, 960 + 900)
+        self.assertEqual(self.ha.mm, {"min": "27.8", "max": "27.8"})
+
+
+class ProtectiveRestoreTests(Base):
+    """Judged on what the ECO reports: a late raise, a split pair or an
+    unsafe gap restores at once, whatever the raise throttle says."""
+
+    def events(self):
+        return [d for (d,) in self.app._db.execute(
+            "SELECT detail FROM events WHERE event='tank_protect'")]
+
+    def test_late_raise_after_a_lowering_restores(self):
+        """35 is slow (lands at 600); the tank falls a little and 34.5
+        goes out at 60 and lands. Then the old 35 lands."""
+        self.ha.delay = 600
+        self.ha.set(TANK, 30.0)
+        self.tick(0)
+        self.ha.delay = 0
+        self.ha.set(TANK, 28.5)
+        self.tick(60)
+        self.assertEqual(self.ha.writes, [(TARGET, 35.0), (TARGET, 34.5)])
+        self.run_to(90, 570)
+        self.assertEqual(len(self.ha.writes), 2)
+        self.tick(600)                         # 35 lands: above 34.5
+        self.assertEqual(self.ha.writes[-1], (TARGET, 27.8))
+        self.assertTrue(self.app._tb["restoring"])
+        self.assertIn("late raise", self.events()[0])
+
+    def test_split_pair_restores_after_optimistic_display(self):
+        self.tick(0)
+        self.ha.set_mm(35.0, 27.8)             # MAX didn't take
+        self.tick(60)                          # poll 60: still optimistic
+        self.assertEqual(self.ha.writes, [(TARGET, 35.0)])
+        self.tick(150)                         # poll 120 = write + ttl
+        self.assertEqual(self.ha.writes[-1], (TARGET, 27.8))
+        self.assertIn("split", self.events()[0])
+
+    def test_gap_bypasses_raise_throttle(self):
+        self.ha.delay, self.ha.ttl = None, 0
+        self.tick(0)                           # asked 35, shows 27.8
+        self.ha.set(TARGET, 35.0)              # ... then the ECO has it
+        self.ha.set(TANK, 28.0)                # falling fast
+        self.tick(30)
+        self.assertEqual(self.ha.writes[-1], (TARGET, 27.8))
+        self.assertIn("above tank", self.events()[0])
+
+
+class ReadinessTests(Base):
+    def test_stale_normal_at_start_then_fresh_35_is_restored(self):
+        self.ha.stall = T0 - 600               # stale snapshot: 27.8
+        self.app._tank_reconcile(self.ha.now)
+        self.assertTrue(self.app._reconcile_pending)
+        self.app._in_window = lambda now: False
+        self.run_to(30, 300)
+        self.assertTrue(self.app._reconcile_pending)
+        self.assertFalse(self.app._quiesced())
+        self.ha.stall = None
+        self.ha.set(TARGET, 35.0)              # first current poll: 35
+        self.tick(330)
+        self.assertEqual(self.ha.writes, [(TARGET, 27.8)])
+        self.assertEqual(kv(self.app)["verify"], "pair")
+
+    def test_incomplete_snapshot_keeps_reconcile_pending(self):
+        self.ha.set_mm(None, 27.8)
+        self.app._tank_reconcile(self.ha.now)
+        self.run_to(30, 300)
+        self.assertTrue(self.app._reconcile_pending)
+        self.assertEqual(self.ha.writes, [])
+        self.ha.set_mm(27.8, 27.8)
+        self.tick(330)
+        self.assertFalse(self.app._reconcile_pending)
+
+
+class DebtVerifyTests(Base):
+    """A debt incurred with pair verification needs pair verification;
+    only legacy debts confirm on the target alone."""
+
+    def test_pair_debt_survives_integration_rollback(self):
+        self.tick(0)
+        self.ha.no_mm = True                   # rolled back to 2.6
+        self.ha.computed = "min"
+        self.ha.set_mm(27.8, 35.0)             # target hides MAX 35
+        self.ha.set(AWAY, "off")
+        self.run_to(30, 3600)
+        self.assertTrue(kv(self.app)["owe"])
+        self.assertGreaterEqual(len(self.ha.write_times(27.8)), 10)
+        self.assertIn("handoff", self.app._problems["tank_restore"])
+        self.ha.no_mm = False                  # 2.7 back: verifiable
+        self.run_to(3630, 5000)
+        self.assertFalse(kv(self.app)["owe"])
+
+    def test_debt_without_verify_field_is_pair(self):
+        self.app._kv_set("tank_boost", {"owe": True, "entity": TARGET,
+                                        "normal": 27.8,
+                                        "raise": [35.0, T0 - 60]})
+        app = self.reload()
+        self.ha.no_mm = True
+        app._tank_reconcile(self.ha.now)
+        self.run_to(30, 2000)
+        self.assertTrue(kv(app)["owe"])
+
+    def test_legacy_debt_confirms_on_target_alone(self):
+        self.app._db.execute("DELETE FROM kv WHERE key='tank_boost'")
+        self.app._kv_set("live", {"boost_active": True})  # pre-kv debt
+        app = self.reload()
+        self.assertEqual(app._tb["verify"], "legacy")
+        self.ha.no_mm = True
+        app._tank_reconcile(self.ha.now)
+        self.run_to(30, 930)
+        self.assertFalse(kv(app)["owe"])
+
+
 class InitializeRecoveryTests(unittest.TestCase):
     """Real initialize() against an existing DB."""
 
@@ -818,8 +1101,8 @@ class InitializeRecoveryTests(unittest.TestCase):
             "zones": [{"name": "z", "climate": "climate.z",
                        "return_entity": "sensor.z_return"}],
             "tank_boost": {"enabled": enabled, "target_entity": target,
-                           "tank_entity": TANK, "stage2_entity": STAGE2,
-                           "lag_entity": LAG},
+                           "tank_entity": TANK, "lag_entity": LAG,
+                           **STAGE_CFG},
         }
         app._refresh_weather = Mock(side_effect=weather or (
             lambda k: self.order.append("weather")))

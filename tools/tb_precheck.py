@@ -12,6 +12,11 @@ LEAD_MIN, PAD_MIN = 45, 30          # probe.lead_min + a safety pad
 NORMAL = 27.8                        # tank target the app restores to
 LAGS = (30.0, 60.0)                  # ECO backup lag before / after the change
 DIFF = 8.0                           # ECO backup differential (never changed)
+MAC = "binary_sensor.mechanical_room_macon_heat_pump_controller_"
+PUMPS = [MAC + "fcec_hp_1_water_pump", MAC + "e540_hp_2_water_pump"]
+LINKS = [MAC + "fcec_hp_1_heat_pump_connected", MAC + "e540_hp_2_heat_pump_connected"]
+RELAYS = ["binary_sensor.aeco_1988_hp_stage_1_running",
+          "binary_sensor.aeco_1988_hp_stage_2_running"]
 now = dt.datetime.now(PT)
 stop = []
 
@@ -50,7 +55,7 @@ def main():
         stop.append("no live cycle on record")
         live = {}
     ws, we = num(live.get("window_start")), num(live.get("window_end"))
-    print("now", now.strftime("%m-%d %H:%M PT"), "| cycle", live.get("cycle_id"),
+    print("now", now.strftime("%m-%d %H:%M (Vancouver, UTC-7)"), "| cycle", live.get("cycle_id"),
           "| planned window", pt(ws), "-", pt(we))
     if ws is None or we is None:
         stop.append("no planned window on record")
@@ -69,7 +74,6 @@ def main():
         stop.append("tank restore owed")
 
     tgt = st("number.aeco_1988_hot_tank_target_temperature")
-    s2 = st("binary_sensor.aeco_1988_hp_stage_2_running")
     lag = st("number.aeco_1988_backup_lag_time")
     dif = st("number.aeco_1988_backup_differential")
     bk = st("binary_sensor.aeco_1988_backup_running")
@@ -79,21 +83,22 @@ def main():
           "| max", ta.get("hot_tank_max_temp"), "| last_poll", ta.get("last_poll"))
     if cur is None or abs(cur - NORMAL) >= 0.25:
         stop.append("target not %.1f" % NORMAL)
-    if "hot_tank_min_temp" in ta or "hot_tank_max_temp" in ta:
-        for k in ("hot_tank_min_temp", "hot_tank_max_temp"):
-            v = num(ta.get(k))
-            if v is None or abs(v - NORMAL) >= 0.25:
-                stop.append("%s not %.1f" % (k, NORMAL))
-        lp = iso_ts(ta.get("last_poll"))
-        if lp is None or not -60 <= t - lp <= 120:
-            stop.append("HBX poll not current (last_poll %s)" % ta.get("last_poll"))
-    else:
-        print("NOTE: HBX integration has no min/max/last_poll attributes:"
-              " the app will not boost until it does")
-    print("stage2", s2.get("state"), "since", s2.get("last_changed"),
-          "| backup", bk.get("state"))
-    if s2.get("state") not in ("on", "off"):
-        stop.append("stage2 unreadable")
+    # the new integration attributes are required: no legacy-mode GO
+    for k in ("hot_tank_min_temp", "hot_tank_max_temp"):
+        v = num(ta.get(k))
+        if v is None or abs(v - NORMAL) >= 0.25:
+            stop.append("%s not %.1f (needs hass_hbxcontrols >= 2.7.0)" % (k, NORMAL))
+    lp = iso_ts(ta.get("last_poll"))
+    if lp is None or not -60 <= t - lp <= 120:
+        stop.append("HBX poll not current (last_poll %s)" % ta.get("last_poll"))
+    # stage timing: Arctic water pumps + unit links (hass-macon), HBX relays
+    for e in PUMPS + LINKS + RELAYS:
+        s = st(e)
+        print(e.split(".", 1)[1], s.get("state"), "since", s.get("last_changed"))
+        want = ("on",) if e in LINKS else ("on", "off")
+        if s.get("state") not in want:
+            stop.append("%s is %s" % (e, s.get("state")))
+    print("backup", bk.get("state"))
     if bk.get("state") != "off":
         stop.append("backup running / unreadable")
     lv, lu = num(lag.get("state")), (lag.get("attributes") or {}).get("unit_of_measurement")

@@ -69,7 +69,7 @@ def _num(v):
         f = float(v)
     except (TypeError, ValueError):
         return None
-    if f != f:  # NaN
+    if not math.isfinite(f):  # NaN / inf
         return None
     return f
 
@@ -95,7 +95,8 @@ class ThermalBattery(hass.Hass):
     _has_excluded = False   # decisions.excluded exists (set at start)
     _tb = None              # tank boost state (kv tank_boost)
     _reconcile_pending = False  # unowned-boost check not done yet
-    _s2_off_seen = None     # last tick the 2nd HP stage read off
+    _ha_down = False        # AppDaemon's HA link is down (plugin_stopped)
+    _mm_since = None        # HBX relays on while the pumps aren't, since
 
     # ================================================================ setup ==
     def initialize(self):
@@ -168,10 +169,21 @@ class ThermalBattery(hass.Hass):
         # The ECO-0600 fires the electric backup when its backup lag runs
         # out with the 2nd HP stage still on (tank short of target). A boost
         # keeps the stages running, so it must be over - restore sent, then
-        # re-sent every 5 min - restore_margin_min before the lag can expire,
-        # timed from the last tick the 2nd stage was seen off. No boost
-        # while the stage, its start or the lag can't be trusted.
-        self.stage2_entity = tb.get("stage2_entity")
+        # re-sent every 5 min - restore_margin_min before the lag can expire.
+        # The lag runs from the call of the second HP: timed from the
+        # moment both Arctic units' water pumps are on (hass-macon, local
+        # push), less stage_start_delay_min for the pump following the
+        # call. The HBX stage relays (cloud) are only a cross-check that
+        # can make the start earlier. No boost while the stage, its start
+        # or the lag can't be trusted.
+        self.stage_pumps = list(tb.get("stage_pumps") or [])
+        self.stage_links = list(tb.get("stage_links") or [])
+        self.stage_relays = list(tb.get("stage_relays") or [])
+        self.stage_delay_s = float(tb.get("stage_start_delay_min", 5)) * 60
+        # a pumps-off spell shorter than this doesn't reset the stage start
+        self.stage_off_confirm_s = float(tb.get("stage_off_confirm_s", 60))
+        # HBX relays both on while the pumps aren't for longer -> no boost
+        self.stage_mismatch_s = float(tb.get("stage_mismatch_s", 120))
         self.lag_entity = tb.get("lag_entity")
         self.restore_margin_s = float(tb.get("restore_margin_min", 15)) * 60
         # A restore only counts once the target reads normal this long
@@ -181,9 +193,11 @@ class ThermalBattery(hass.Hass):
         self.restore_settle_s = float(tb.get("restore_settle_min", 15)) * 60
         # HBX cloud poll interval. The target entity carries the time of the
         # integration's last successful poll (last_poll); an HBX reading
-        # only counts as current when that is <= 2 polls old, and the lag
-        # budget gives up one poll for the cloud's own sampling delay.
+        # only counts as current when that is <= 2 polls old.
         self.hbx_poll_s = float(tb.get("hbx_poll_s", 60))
+        # how long the integration shows a written value before the
+        # controller's own (optimistic override)
+        self.hbx_ttl_s = max(2 * self.hbx_poll_s, 120.0)
         # Alert (once) when the target still isn't normal this long into a
         # restore, or isn't confirmed this long after settle.
         self.restore_alert_s = float(tb.get("restore_alert_min", 10)) * 60
@@ -317,6 +331,10 @@ class ThermalBattery(hass.Hass):
         # Its own callback, registered before any optional startup work, so
         # nothing below (or a failing tick) can stop a restore.
         self.run_every(self._tank_tick, "now+5", self.tick_s)
+        try:
+            self._stage_listen()
+        except Exception as exc:  # noqa: BLE001
+            self.log("stage tracking setup failed: %s" % exc, level="ERROR")
         self._init_db()
         self._has_excluded = False
         try:
@@ -620,6 +638,12 @@ class ThermalBattery(hass.Hass):
         if not self.backup_entity:
             return False
         return str(self.get_state(self.backup_entity)) == "on"
+
+    def _backup_off(self):
+        """Explicitly off (not unavailable/unknown) - the boost needs it."""
+        if not self.backup_entity:
+            return False
+        return str(self.get_state(self.backup_entity)) == "off"
 
     def _backup_off_since(self, now):
         """When the backup last changed state (so a restart doesn't restart
@@ -2022,16 +2046,22 @@ class ThermalBattery(hass.Hass):
     #   restore_since / alerted   unresolved-restore alerting (once)
     #   dispatched a normal command went out in this restore (handoff:
     #              quiesced only needs this; the debt needs the settle)
-    #   s2         2nd-stage tracking {state, on, off_seen}
+    #   verify     "pair": the debt clears only on a current HBX poll that
+    #              shows target, MIN and MAX at normal (any debt from a
+    #              raise of ours, or found with min/max visible);
+    #              "legacy": target only (pre-kv debt, or an unowned value
+    #              found on an integration without min/max). Missing = pair.
+    #   s2         2nd-stage tracking {both, since, nb_from, nb_last}
     # The HBX integration shows a written value optimistically for
     # max(2 x scan interval, 120 s), then the controller's own value, so a
-    # restore only counts once the target reads normal restore_settle_min
-    # after the last write of either kind. The service writes the hot-tank
+    # restore only counts once a poll taken restore_settle_min after the
+    # last write of either kind reads normal (the poll's own time, from
+    # last_poll - not when we look at it). The service writes the hot-tank
     # MIN and MAX separately and the entity shows the controller's computed
     # target, so the integration also exposes both settings (attributes
     # hot_tank_min_temp / hot_tank_max_temp) and the time of its last
-    # successful poll (last_poll); a restore needs all three at normal on
-    # a current poll, and no boost runs without them.
+    # successful poll (last_poll); a pair restore needs all three at
+    # normal on such a poll, and no boost runs without them.
     def _time(self):
         return time.time()
 
@@ -2056,14 +2086,21 @@ class ThermalBattery(hass.Hass):
                 "mm": ("hot_tank_min_temp" in at
                        and "hot_tank_max_temp" in at)}
 
-    def _tank_at(self, r, value):
+    def _tank_at(self, r, value, pair=True):
         """True when target, min and max all read `value` on a current
-        poll. Without min/max (older integration) only the target can be
-        checked - no boost runs then, so only debts we didn't split."""
+        poll. Without min/max (older integration) only a legacy debt
+        (pair=False) can be checked, on the target alone."""
+        if pair and not r["mm"]:
+            return False
         vals = [r["cur"]] + ([r["lo"], r["hi"]] if r["mm"] else [])
         return (all(v is not None and abs(v - value) < TANK_TOL
                     for v in vals)
                 and (r["fresh"] is not None or not r["mm"]))
+
+    def _tank_complete(self, r):
+        """A current poll with target, MIN and MAX all readable."""
+        return bool(r["mm"] and r["fresh"] is not None
+                    and None not in (r["cur"], r["lo"], r["hi"]))
 
     def _tb_load(self):
         st = self._kv_get("tank_boost")
@@ -2073,7 +2110,7 @@ class ThermalBattery(hass.Hass):
             if old.get("boost_active"):
                 # pre-kv versions kept the debt in live
                 st.update(owe=True, entity=self.boost_entity,
-                          normal=self.boost_normal)
+                          normal=self.boost_normal, verify="legacy")
         if st.get("owe") and not st.get("entity"):
             self.log("tank restore owed but no target entity on record;"
                      " dropping it", level="ERROR")
@@ -2096,7 +2133,13 @@ class ThermalBattery(hass.Hass):
         except Exception as exc:  # noqa: BLE001
             self.log("tank state save failed: %s" % exc, level="ERROR")
 
-    def _restore_msg(self, st, cur):
+    def _restore_msg(self, st, cur, r=None):
+        if (r is not None and not r.get("mm")
+                and st.get("verify", "pair") != "legacy"):
+            return ("ECO-0600 tank target %s: can't verify the restore to"
+                    " %.1f - the HBX integration no longer shows hot tank"
+                    " MIN/MAX (operator handoff needed)"
+                    % (st.get("entity"), float(st.get("normal") or 0)))
         return ("ECO-0600 tank target %s is %s, can't restore it to %.1f"
                 % (st.get("entity"), "unavailable" if cur is None
                    else "%.1f" % cur, float(st.get("normal") or 0)))
@@ -2121,8 +2164,14 @@ class ThermalBattery(hass.Hass):
             self._check_unowned(now)
 
     def _check_unowned(self, now):
+        """Stays pending (no boost, not quiesced) until a trustworthy read:
+        with the min/max attributes present, a current poll with all three
+        values; on an older integration, a readable target."""
         r = self._tank_read(self.boost_entity, now)
-        if r["cur"] is None:
+        if r["mm"]:
+            if not self._tank_complete(r):
+                return
+        elif r["cur"] is None:
             return
         top = max(v for v in (r["cur"], r["lo"], r["hi"]) if v is not None)
         if top > self.boost_normal + TANK_TOL:
@@ -2130,7 +2179,8 @@ class ThermalBattery(hass.Hass):
             # stays pending (no boost, not quiesced) and runs again
             try:
                 self._tb.update(owe=True, entity=self.boost_entity,
-                                normal=self.boost_normal)
+                                normal=self.boost_normal,
+                                verify="pair" if r["mm"] else "legacy")
                 self._begin_restore(now, strict=True)
                 self._reconcile_pending = False
             except Exception as exc:  # noqa: BLE001
@@ -2186,11 +2236,20 @@ class ThermalBattery(hass.Hass):
             r = {"cur": None, "lo": None, "hi": None, "fresh": None,
                  "mm": True}
         cur = r["cur"]
-        ok = self._tank_at(r, normal)
+        pair = st.get("verify", "pair") != "legacy"
+        ok = self._tank_at(r, normal, pair)
         sent = st.get("restore_ts")
         raised = (st.get("raise") or [None, 0])[1]
-        if (ok and sent is not None
-                and now >= max(sent, raised) + self.restore_settle_s):
+        settled = False
+        if ok and sent is not None:
+            deadline = max(sent, raised) + self.restore_settle_s
+            if r["mm"]:
+                # the poll itself must be after the deadline: a cached
+                # sample taken before a late raise landed proves nothing
+                settled = r["fresh"] >= deadline
+            else:
+                settled = now >= deadline     # legacy debt, old integration
+        if settled:
             self._event(None, "tank_restore", "confirmed %.1f" % cur)
             self._tb = {"owe": False, "s2": st.get("s2")}
             self._tb_save_soft()
@@ -2217,7 +2276,7 @@ class ThermalBattery(hass.Hass):
             el = now - float(st.get("restore_since") or now)
             if ((el >= self.restore_alert_s and not ok)
                     or el >= self.restore_alert_s + self.restore_settle_s):
-                msg = self._restore_msg(st, cur)
+                msg = self._restore_msg(st, cur, r)
                 if st.get("alerted"):
                     self._problems["tank_restore"] = msg
                 else:
@@ -2228,92 +2287,224 @@ class ThermalBattery(hass.Hass):
         except Exception as exc:  # noqa: BLE001
             self.log("restore alert failed: %s" % exc, level="ERROR")
 
-    def _track_stage2(self, now):
-        """-> 'on' / 'off' / None (unknown or no trustworthy start).
-        A stage-2 run starts at the last tick it was seen off; the budget
-        only resets on an observed off. A start we can't vouch for (first
-        sight is 'on', no earlier off on record) means no boost."""
-        if not self.stage2_entity:
+    # ------------------------------------------------- 2nd-stage timing --
+    # The ECO-0600's backup lag runs from its call of the second HP stage.
+    # The HBX cloud feed can't time that (its last_poll is a cloud
+    # heartbeat, not proof the stage data is current), so the stage is
+    # timed from the Arctic units' own water pumps via hass-macon (local
+    # push, ~1 Hz): the pump of a called unit starts within ~30 s of the
+    # relay. "Both pumps on" = 2nd stage on.
+    #
+    # Only observations count: a state_changed event (its old and new
+    # value, at the time HA recorded the change), or a read at startup /
+    # when AppDaemon's HA link comes back. A not-both reading is a lower
+    # bound on when the current both-on spell can have started, so the
+    # start used is the last not-both observation before it - gaps (link
+    # down, entities unavailable) only make that earlier. A not-both spell
+    # shorter than stage_off_confirm_s keeps the previous start (the ECO
+    # may not have dropped the stage); unknown previous start = no boost.
+    def _stage_listen(self):
+        for e in self.stage_pumps + self.stage_links:
+            self.listen_state(self._on_stage_change, e)
+        self.listen_event(self._on_plugin, "plugin_stopped")
+        self.listen_event(self._on_plugin, "plugin_started")
+        self._stage_observe(self._time(), self._stage_comp())
+
+    def _stage_comp(self, override=None):
+        """-> True (all pumps on), False (not all on), None (can't tell:
+        no pumps configured, HA link down, a pump or unit link not
+        reporting)."""
+        if self._ha_down or not self.stage_pumps:
             return None
+        ov = override or {}
+
+        def val(e):
+            return str(ov[e] if e in ov else self.get_state(e))
+        if any(val(e) != "on" for e in self.stage_links):
+            return None
+        pumps = [val(e) for e in self.stage_pumps]
+        if any(p not in ("on", "off") for p in pumps):
+            return None
+        return all(p == "on" for p in pumps)
+
+    def _event_time(self, entity, now):
+        """When HA recorded the entity's last change, if plausible."""
+        try:
+            ts = _parse_iso(self.get_state(entity, attribute="last_changed"))
+        except Exception:  # noqa: BLE001
+            ts = None
+        if ts is None or not now - 300 <= ts <= now:
+            return now
+        return ts
+
+    def _on_stage_change(self, entity, attribute, old, new, kwargs):
+        try:
+            now = self._time()
+            t = self._event_time(entity, now)
+            # the state just before the change, then the new one
+            self._stage_observe(t, self._stage_comp({entity: old}))
+            self._stage_observe(t, self._stage_comp())
+        except Exception as exc:  # noqa: BLE001
+            self.log("stage tracking failed: %s" % exc, level="ERROR")
+
+    def _on_plugin(self, event, data, kwargs):
+        """AppDaemon 4.5 stops this app when its HA link fails and starts
+        it again (initialize, fresh state) when it's back; this covers the
+        moments in between. plugin_started fires before AppDaemon reloads
+        HA's states, so it reads nothing: _stage applies the current
+        reading (unsaved) and the next event persists it."""
+        self._ha_down = event == "plugin_stopped"
+        if self._ha_down:
+            self.log("HA link down: stage tracking paused", level="WARNING")
+
+    def _s2_next(self, s2, t, comp):
+        s2 = dict(s2 or {})
+        both = s2.get("both")
+        if comp:
+            if both is False:
+                last = s2.get("nb_last")
+                if (last is not None and last - float(s2.get("nb_from")
+                                                      or last)
+                        >= self.stage_off_confirm_s):
+                    s2["since"] = last
+                # else: a blip - keep the previous start (None = unknown)
+            elif both is None:
+                s2["since"] = None      # never seen it start
+            s2["both"] = True
+        else:
+            if both is not False:
+                s2["nb_from"] = t
+            s2["nb_last"] = max(t, float(s2.get("nb_last") or 0))
+            s2["both"] = False
+        return s2
+
+    def _stage_observe(self, t, comp):
+        if comp is None:
+            return
         st = self._tb
-        s2 = st.get("s2") or {}
-        state = (self.get_state(self.stage2_entity, attribute="all")
-                 or {}).get("state")
-        if state == "off":
-            # an off only counts as of the HBX poll that saw it, and only
-            # if that poll is current: a stalled feed can't move it forward
-            if not self.boost_entity:
-                return None
-            seen = self._hbx_fresh((self.get_state(
-                self.boost_entity, attribute="all") or {}).get("attributes"),
-                now)
-            if seen is None:
-                return None
-            seen = min(seen, now)
-            self._s2_off_seen = max(seen, getattr(self, "_s2_off_seen",
-                                                  None) or 0)
-            # persist on the transition and every few minutes, so after a
-            # restart the last off on record is a recent lower bound
-            if (s2.get("state") != "off" or s2.get("on") is not None
-                    or seen - float(s2.get("off_seen") or 0)
-                    >= TANK_RETRY_S):
-                st["s2"] = {"state": "off", "on": None,
-                            "off_seen": self._s2_off_seen}
-                self._tb_save()
-            return "off"
-        if state != "on":
+        s2 = self._s2_next(st.get("s2"), t, comp)
+        if s2 != (st.get("s2") or {}):
+            st["s2"] = s2
+            self._tb_save_soft()
+
+    def _hbx_stage(self, now):
+        """-> (relays_both_on, earliest start) from the HBX relays;
+        raises ValueError when they can't be read."""
+        if not self.stage_relays:
+            return False, None
+        sts = [self.get_state(e, attribute="all") or {}
+               for e in self.stage_relays]
+        vals = [s.get("state") for s in sts]
+        if any(v not in ("on", "off") for v in vals):
+            raise ValueError("HBX stage relays %s" % vals)
+        if not all(v == "on" for v in vals):
+            return False, None
+        lcs = [_parse_iso(s.get("last_changed")) for s in sts]
+        if any(ts is None or ts > now + 60 for ts in lcs):
+            raise ValueError("HBX stage relay times %s" % lcs)
+        # the relay may have closed up to a poll before the cloud saw it
+        return True, max(lcs) - self.hbx_poll_s
+
+    def _stage(self, now):
+        """-> ("on", start) / ("off", None) / None (no boost)."""
+        comp = self._stage_comp()
+        if comp is None:
             return None
-        if s2.get("on") is None:
-            off = getattr(self, "_s2_off_seen", None) or s2.get("off_seen")
-            if off is None:
-                return None
-            st["s2"] = {"state": "on", "on": min(off, now),
-                        "off_seen": s2.get("off_seen")}
-            self._tb_save()
-        return "on"
+        # the state_changed callback may not have run yet for what the
+        # cache already shows: apply it (unsaved) the same way
+        s2 = self._s2_next(self._tb.get("s2"), now, comp)
+        try:
+            hbx_on, hbx_start = self._hbx_stage(now)
+        except ValueError as exc:
+            self.log("stage cross-check: %s" % exc, level="DEBUG")
+            return None
+        if hbx_on and not comp:
+            if self._mm_since is None:
+                self._mm_since = now
+            if now - self._mm_since > self.stage_mismatch_s:
+                return None     # the cloud says stage 2, the pumps don't
+            return ("on", hbx_start)
+        self._mm_since = None
+        if not comp:
+            return ("off", None)
+        since = s2.get("since")
+        if since is None:
+            return None         # no trustworthy start
+        if hbx_on:
+            since = min(since, hbx_start)
+        return ("on", float(since))
 
     def _lag_left(self, now, stage):
         """-> seconds until the ECO-0600 backup lag can expire, or None if
-        the stage, the lag or its unit can't be trusted."""
+        the stage, the lag or its unit can't be trusted. The ECO's call
+        may come up to stage_start_delay_min before the pumps show it."""
         if stage is None or not self.lag_entity:
             return None
         s = self.get_state(self.lag_entity, attribute="all") or {}
         lag = _num(s.get("state"))
         unit = (s.get("attributes") or {}).get("unit_of_measurement")
-        if (lag is None or not math.isfinite(lag) or lag <= 0
-                or unit not in LAG_UNITS):
+        if lag is None or lag <= 0 or unit not in LAG_UNITS:
             return None
-        # one poll of the budget goes to the cloud's sampling delay: the
-        # stage may have come on just after the last off we saw
-        if stage == "off":
-            return lag * 60 - self.hbx_poll_s
-        return self._tb["s2"]["on"] + lag * 60 - self.hbx_poll_s - now
+        if stage[0] == "off":
+            return lag * 60 - self.stage_delay_s
+        return stage[1] - self.stage_delay_s + lag * 60 - now
 
     def _boost_want(self, now):
         """-> the tank target to ask for, or None (no boost). Any failed
-        read makes the boost ineligible."""
-        stage = self._track_stage2(now)
+        or unusable read makes the boost ineligible."""
         live = self.live
         if not (self.boost_enabled and live and self._is_away()
-                and not self._backup_on() and self._in_window(now)
+                and self._backup_off() and self._in_window(now)
                 and any(zs["session"] and not zs["session"].get("probe")
                         and zs.get("capped")
                         for zs in live["zones"].values())):
             return None
-        left = self._lag_left(now, stage)
+        left = self._lag_left(now, self._stage(now))
         # over (restore sent) restore_margin before the lag can expire,
         # even if the next tick is a full tick_s away
         if left is None or left <= self.restore_margin_s + self.tick_s:
             return None
         r = self._tank_read(self.boost_entity, now)
-        if not r["mm"] or r["fresh"] is None:
-            return None     # can't verify the restore or the stage timing
+        if not self._tank_complete(r):
+            return None     # can't verify a restore: target, MIN, MAX
         tank, age = self._read(self.boost_tank_entity)
         if tank is None or age is None or age >= 900:
             return None
         want = max(self.boost_normal, min(self.boost_temp,
                                           tank + self.boost_ahead))
         return want if want > self.boost_normal + TANK_TOL else None
+
+    def _boost_unsafe(self, now):
+        """While a boost of ours is out: -> why it must be restored now,
+        or None. Judged on what the ECO reports, not what we asked for:
+        - the target more than max_ahead_c (+ 2 x tolerance) above the
+          tank (the backup differential watches that gap);
+        - on a poll taken after the optimistic display of our last write
+          ended: MIN != MAX (a half-applied write), or anything above
+          our last command (an earlier, higher raise landed late)."""
+        st = self._tb
+        r = self._tank_read(st["entity"], now)
+        if r["fresh"] is None:
+            return None     # nothing current; _boost_want ends the boost
+        vals = [v for v in (r["cur"], r["lo"], r["hi"]) if v is not None]
+        if not vals:
+            return None
+        top = max(vals)
+        tank, age = self._read(self.boost_tank_entity)
+        if (tank is not None and age is not None and age < 900
+                and top - tank > self.boost_ahead + 2 * TANK_TOL):
+            return "target %.1f is %.1f above tank %.1f" % (
+                top, top - tank, tank)
+        last = st.get("raise")
+        if not last or r["fresh"] < float(last[1]) + self.hbx_ttl_s:
+            return None
+        if (r["lo"] is not None and r["hi"] is not None
+                and abs(r["lo"] - r["hi"]) > TANK_TOL):
+            return "MIN %.1f / MAX %.1f split" % (r["lo"], r["hi"])
+        if top > float(last[0]) + TANK_TOL:
+            return "reads %.1f, last asked %.1f (late raise)" % (
+                top, float(last[0]))
+        return None
 
     def _tank_tick(self, kwargs):
         try:
@@ -2326,14 +2517,25 @@ class ThermalBattery(hass.Hass):
         st = self._tb
         if st.get("restoring"):
             self._restore_step(now)
-            try:
-                self._track_stage2(now)    # keep watching for an off
-            except Exception:  # noqa: BLE001
-                pass
             return
         if self._reconcile_pending:
             self._check_unowned(now)
             if self._reconcile_pending or self._tb.get("restoring"):
+                return
+        if st.get("owe"):
+            try:
+                why = self._boost_unsafe(now)
+            except Exception as exc:  # noqa: BLE001
+                why = "safety check failed: %s" % exc
+            if why:
+                self.log("tank boost: protective restore (%s)" % why,
+                         level="WARNING")
+                self._begin_restore(now)
+                self._restore_step(now)
+                try:
+                    self._event(None, "tank_protect", why)
+                except Exception as exc:  # noqa: BLE001
+                    self.log("event write failed: %s" % exc, level="ERROR")
                 return
         try:
             want = self._boost_want(now)
@@ -2361,7 +2563,7 @@ class ThermalBattery(hass.Hass):
             return    # close enough while stepping up
         # intent first: a crash or a late landing still gets restored
         st.update(owe=True, entity=self.boost_entity,
-                  normal=self.boost_normal)
+                  normal=self.boost_normal, verify="pair")
         st["raise"] = [want, now]
         self._tb_save()
         self._set_tank_target(self.boost_entity, want, "tank %s" % (

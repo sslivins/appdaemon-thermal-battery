@@ -404,6 +404,15 @@ def robust_low(steps, start, end):
             and r["T"] is not None]
     return min(vals) if vals else None
 
+
+def error_margin(errors, quantile, min_n, default, maximum):
+    """Conservative observed quantile, without rounding down between ranks."""
+    errors = sorted(errors)
+    if len(errors) < min_n:
+        return min(maximum, max(0.0, default))
+    rank = math.ceil(quantile * (len(errors) - 1))
+    return min(maximum, max(0.0, errors[rank]))
+
 # ---------------------------------------------------------- decision ------
 def charge_rate(steps):
     """Typical heat per step (C*min) while the zone calls for a whole step:
@@ -412,7 +421,7 @@ def charge_rate(steps):
     return v[int(0.75 * (len(v) - 1))] if len(v) >= 4 else None
 
 
-def charge_profile(steps, start, end, rate, Q):
+def charge_profile(steps, start, end, rate, Q, available=None):
     """Copy of steps with Q (C*min) delivered from start at `rate` per step
     until done or `end`."""
     out = []
@@ -421,7 +430,8 @@ def charge_profile(steps, start, end, rate, Q):
         r = dict(r)
         r["q"] = 0.0
         if start <= r["t"] < end and left > 0:
-            d = min(rate, left)
+            d = min(rate * (available.get(r["t"], 0.0)
+                            if available is not None else 1.0), left)
             r["q"] = d / 100.0
             left -= d
         out.append(r)
@@ -429,12 +439,13 @@ def charge_profile(steps, start, end, rate, Q):
 
 
 def required_charge(p, x, future, start, end, rate, cap, target, low_start,
-                    low_end, tol=10.0):
+                    low_end, tol=10.0, available=None):
     """Smallest charge Q (C*min, delivered from `start`) that keeps the
     simulated air low over [low_start, low_end) at or above target.
     -> (Q, low_without, low_with, capped) or None."""
     def low(Q):
-        sim = simulate(p, x, charge_profile(future, start, end, rate, Q))
+        sim = simulate(p, x, charge_profile(
+            future, start, end, rate, Q, available))
         v = [a for (a, _), r in zip(sim, future)
              if low_start <= r["t"] < low_end]
         return min(v) if v else None

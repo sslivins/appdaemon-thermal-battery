@@ -27,7 +27,17 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
   so this is proportional to energy and doesn't depend on tank or supply
   temperature.
 - **Charging.** The plan picks the warmest `window_hours` block between
-  `window_earliest` and `window_latest`. In that block, zones are charged in
+  `window_earliest` and `window_latest`. With `window_max_hours` above
+  `window_hours`, it tests progressively longer windows and selects the
+  shortest one that meets the live zones' slab targets, warmest first.
+  If none can meet every target, it picks the window with the smallest
+  predicted total shortfall and reports it in `window_capacity`. The
+  example config permits five to eight hours inside 11:00–19:00.
+  Estimates include the median productive fraction of recent
+  backup-interrupted calls and reserve shared zone load in priority order.
+  This changes neither backup pauses nor cooldowns. Explicit per-zone
+  `max_run_min` limits still apply; otherwise the maximum window is the
+  runtime limit. In that block, zones are charged in
   list order (big zones first) while the zones' summed `load` stays within
   `max_load` (large zones are load 2, so two never run together; probes
   follow the same rule, and zones already calling on their own count too).
@@ -219,6 +229,10 @@ The margin covers the model's own error: per zone, the `margin.quantile` of
 `margin.days`, kept in `[0, margin.max_c]` (`margin.default_c` until a zone
 has `margin.min_n` scored nights). Overshoot for `k` learning is judged
 against the same raised aim.
+The default history is seven days so recent errors are not diluted by old,
+mild nights. The quantile rounds upward between observed ranks, rather than
+selecting a smaller error. This is a bounded error allowance, not a claim
+that the physical model's raw prediction is exact.
 
 Heat per sample is weighted by the real time to the next sample. The need
 is compared with all loop heat since the decision (`heat` in the zone
@@ -236,7 +250,11 @@ For `live_zones` the decision drives the charge, up or down: a live zone
 charges the slab model's need, zero included (`target` in the zone state;
 `session_start` logs `slab` or `k fallback`). A replan can end a charge
 early or reopen a zone that stopped. Needs under `min_charge` (20) are
-skipped. The `k` budget is only used when a zone has no slab decision (no
+skipped unless the model reports insufficient capacity. A capped zone
+continues best-effort charging until a later replan says its target is
+achievable and reached, or a backup, runtime, window or other existing
+safety condition stops it. A capacity estimate is not a completed heat goal.
+The `k` budget is only used when a zone has no slab decision (no
 fit, state or forecast), and on slab-controlled days `k` may rise (backstop
 heat) but not fall, so the fallback stays sized for real losses. Non-live
 zones are logged only.
@@ -279,7 +297,8 @@ restarts don't send pushes. Each push is also logged as a
   setpoint restore is confirmed and the tank boost is back to normal.
   [bdl_modes](https://github.com/sslivins/appdaemon-bdl-modes) waits for it
   before writing thermostats.
-  Attributes: plan, window, last grade.
+  Attributes include the plan, window, observed `charge_duty`, and the
+  per-zone `window_capacity` prediction (including targets and shortfalls).
 - `sensor.thermal_battery_<zone>_charge`: delivered heat today. Attributes:
   budget, unplanned, k, session state.
 - `sensor.thermal_battery_<zone>_k`: the learned `k`, with long-term stats.

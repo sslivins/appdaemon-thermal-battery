@@ -37,7 +37,7 @@ thermal_battery:
   # default_c until a zone has min_n scored nights.
   margin:
     quantile: 0.9
-    days: 21
+    days: 7                # respond to recent model error rather than old mild nights
     min_n: 5
     default_c: 0.5
     max_c: 1.0
@@ -52,6 +52,7 @@ thermal_battery:
   window_earliest: "11:00"  # charging window = warmest window_hours block
   window_latest: "19:00"    #   inside [earliest, latest]
   window_hours: 5
+  window_max_hours: 8       # extend only when the five-hour window is insufficient
   min_session_min: 30       # don't start a charge with less window left
   # Live zones charge the slab model's need (k budget = fallback only),
   # re-decided this often inside the window. Needs below min_charge C*min

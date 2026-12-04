@@ -45,6 +45,7 @@ import appdaemon.plugins.hass.hassapi as hass
 import requests
 
 import tb_model
+import tb_plan
 import tb_slab
 
 try:
@@ -131,6 +132,14 @@ class ThermalBattery(hass.Hass):
         self.window_earliest = _hhmm(a.get("window_earliest", "11:00"))
         self.window_latest = _hhmm(a.get("window_latest", "19:00"))
         self.window_hours = int(a.get("window_hours", 5))
+        self.window_max_hours = int(a.get("window_max_hours",
+                                          self.window_hours))
+        window_span = (self.window_latest.hour * 60
+                       + self.window_latest.minute
+                       - self.window_earliest.hour * 60
+                       - self.window_earliest.minute) / 60.0
+        if not 0 < self.window_hours <= self.window_max_hours <= window_span:
+            raise ValueError("charging window hours exceed configured bounds")
         self.min_session_min = float(a.get("min_session_min", 30))
         self.max_load = float(a.get("max_load", 3))
         self.flush_min = float(a.get("flush_min", 8))
@@ -204,7 +213,7 @@ class ThermalBattery(hass.Hass):
         # (hind_low - actual_low) over the last `days`.
         m = a.get("margin", {}) or {}
         self.margin_quantile = float(m.get("quantile", 0.9))
-        self.margin_days = float(m.get("days", 21))
+        self.margin_days = float(m.get("days", 7))
         self.margin_min_n = int(m.get("min_n", 5))
         self.margin_default = float(m.get("default_c", 0.5))
         self.margin_max = float(m.get("max_c", 1.0))
@@ -241,7 +250,7 @@ class ThermalBattery(hass.Hass):
                 "k_min": float(z.get("k_min", 0.0)),
                 "k_max": float(z.get("k_max", 50.0)),
                 "max_run_min": float(z.get("max_run_min",
-                                             self.window_hours * 60)),
+                                             self.window_max_hours * 60)),
                 "load": float(z.get("load", 1)),
                 "max_budget": float(z.get("max_budget", 5000)),
                 "priority": int(z.get("priority", i)),
@@ -718,7 +727,11 @@ class ThermalBattery(hass.Hass):
                 if zs.get("stop_reason") == "terminate":
                     zs["done"] = False
                     zs["stop_reason"] = None
+            self.live["slab_ts"] = None
             if self.live.get("plan_hdh") is None:
+                self._make_plan(retry=True)
+            elif self.live.get("window_max_hours", self.window_hours) \
+                    != self.window_max_hours:
                 self._make_plan(retry=True)
             self._event(None, "resume_cycle", cid)
             return
@@ -870,11 +883,30 @@ class ThermalBattery(hass.Hass):
             t += dt.timedelta(hours=1)
         ws = best[1] if best else self._at(day, self.window_earliest)
         we = ws + dt.timedelta(hours=self.window_hours)
+        live["charge_duty"] = (self._charge_duty(time.time())
+                              if self.window_max_hours > self.window_hours
+                              else 1.0)
+        live["window_capacity"] = {}
+        if self.window_max_hours > self.window_hours and self.slab_enabled:
+            choice = self._adaptive_window(cs, ce, temps)
+            if choice:
+                ws = dt.datetime.fromtimestamp(choice["start"], self.tz)
+                we = dt.datetime.fromtimestamp(choice["end"], self.tz)
+                best = (choice["mean"], ws)
+                live["window_capacity"] = choice["results"]
+                self._event(None, "window_capacity",
+                            "%dh duty=%.2f deficit=%.2fC %s" % (
+                                choice["hours"], live["charge_duty"],
+                                choice["deficit"],
+                                {n: round(r["low_with"], 2)
+                                 for n, r in choice["results"].items()}))
+        live["window_max_hours"] = self.window_max_hours
         live["plan_hdh"] = round(hdh, 1)
         live["plan_solar"] = self._solar(cs, ce)
         live["plan_error"] = None
         live["window_start"] = ws.timestamp()
         live["window_end"] = we.timestamp()
+        live["slab_ts"] = None
         live["window_mean_c"] = round(best[0], 1) if best else None
         for z in self.zones:
             zs = live["zones"][z["name"]]
@@ -889,6 +921,57 @@ class ThermalBattery(hass.Hass):
                        we.strftime("%H:%M"), live.get("window_mean_c") or 0,
                        {n: s["budget"] for n, s in live["zones"].items()},
                        " (retry)" if retry else ""))
+
+    def _charge_duty(self, now):
+        with self._db_lock:
+            rows = self._db.execute(
+                "SELECT ts,zone,event,detail FROM events WHERE ts>=?"
+                " AND event IN ('session_start','session_end')"
+                " ORDER BY ts", (int(now - 7 * 86400),)).fetchall()
+        return tb_plan.backup_duty(rows, self.backup_cooldown_min)
+
+    def _adaptive_window(self, cs, ce, temperatures):
+        now = time.time()
+        t_now = int(now // tb_slab.STEP * tb_slab.STEP)
+        end = ce.timestamp()
+        future = tb_slab.build_steps(
+            [], self._weather_rows(t_now, end), t_now, end)
+        if not future or any(r["Tout"] is None for r in future):
+            self._event(None, "window_fallback", "incomplete forecast")
+            return None
+        zones = []
+        for z in self.zones:
+            name = z["name"]
+            if not self._is_live(name):
+                continue
+            p = (self._slab_params.get(name) or {}).get("p")
+            if not p:
+                self._event(name, "window_fallback", "no slab fit")
+                return None
+            hist = self._slab_steps(
+                name, now - self.predict_train_days * 86400, t_now)
+            x, _, _, _ = tb_slab.kfilter(p, hist, z["air_coarse"])
+            if x is None:
+                self._event(name, "window_fallback", "no slab state")
+                return None
+            margin, _ = self._margin(name, now)
+            zones.append({
+                "name": name, "params": p, "state": x,
+                "rate": tb_slab.charge_rate(hist) or 200.0,
+                "target": self.target_low + margin, "load": z["load"],
+                "max_run_min": max(0.0, z["max_run_min"]
+                                   - self.live["zones"][name]["run_min"]),
+                "night_start": self._at(cs, self.night_start).timestamp(),
+                "cycle_end": end,
+            })
+        if not zones:
+            return None
+        return tb_plan.choose_window(
+            zones, future, temperatures,
+            int(self._at(cs, self.window_earliest).timestamp()),
+            int(self._at(cs, self.window_latest).timestamp()),
+            self.window_hours, self.window_max_hours, self.max_load,
+            self.live["charge_duty"])
 
     # ========================================================== predictor ==
     def _zone_steps(self, name, start_ts, end_ts):
@@ -1031,12 +1114,15 @@ class ThermalBattery(hass.Hass):
                 parts.append("%s: no state/forecast" % name)
                 continue
             rate = tb_slab.charge_rate(hist) or 200.0
-            cap = min(rate * max(0.0, we - t_now) / step,
-                      rate * z["max_run_min"] * 60 / step)
+            duty = live.get("charge_duty", 1.0)
+            cap = min(rate * duty * max(0.0, we - t_now) / step,
+                      rate * max(0.0, z["max_run_min"]
+                                 - zs["run_min"]) * 60 / step)
             margin, n_err = self._margin(name, now)
             zs["margin"] = round(margin, 2)
             target = self.target_low + margin
-            res = tb_slab.required_charge(p, x, future, t_now, we, rate, cap,
+            res = tb_slab.required_charge(p, x, future, t_now, we,
+                                          rate * duty, cap,
                                           target, ns, ce)
             if res is None:
                 parts.append("%s: no night steps" % name)
@@ -1096,11 +1182,10 @@ class ThermalBattery(hass.Hass):
                 " AND issued_ts>=? AND hind_low IS NOT NULL AND actual_low"
                 " IS NOT NULL", (name, int(now - self.margin_days * 86400))
             ).fetchall()
-        errs = sorted(r[0] for r in rows)
-        if len(errs) < self.margin_min_n:
-            return min(self.margin_max, self.margin_default), len(errs)
-        q = errs[int(round(self.margin_quantile * (len(errs) - 1)))]
-        return min(self.margin_max, max(0.0, q)), len(errs)
+        errs = [r[0] for r in rows]
+        return tb_slab.error_margin(
+            errs, self.margin_quantile, self.margin_min_n,
+            self.margin_default, self.margin_max), len(errs)
 
     def _score_decisions(self, cycle_id, cs, ce):
         """Re-run each decision's model from its stored state with the heat
@@ -1749,7 +1834,9 @@ class ThermalBattery(hass.Hass):
             if zs["session"] or zs["done"] or zs["restore"]:
                 continue
             remaining = self._remaining(zs)
-            if remaining <= (self.min_charge if zs.get("slab") else 0):
+            if (not zs.get("capped")
+                    and remaining <= (self.min_charge if zs.get("slab")
+                                      else 0)):
                 zs["done"] = True
                 zs["stop_reason"] = zs["stop_reason"] or "no need"
                 continue
@@ -1831,7 +1918,8 @@ class ThermalBattery(hass.Hass):
             elif now - sess["start"] >= self.probe_max_min * 60:
                 self._end_session(name, "max time", restore=True)
             return
-        if self._remaining(zs) <= 0:
+        # A capped estimate is available capacity, not a satisfied heat goal.
+        if not zs.get("capped") and self._remaining(zs) <= 0:
             self._end_session(name, "budget reached", restore=True)
         elif zs["run_min"] >= z["max_run_min"]:
             self._end_session(name, "max run", restore=True)
@@ -2104,6 +2192,8 @@ class ThermalBattery(hass.Hass):
             "window_start": fmt(live.get("window_start")),
             "window_end": fmt(live.get("window_end")),
             "window_mean_c": live.get("window_mean_c"),
+            "charge_duty": round(live.get("charge_duty", 1.0), 3),
+            "window_capacity": live.get("window_capacity", {}),
             "charging": charging, "dry_run": self.dry_run,
             "live_zones": sorted(self.live_zones),
             "weather_last_ok": fmt(self.weather_ok_ts),
@@ -2118,6 +2208,8 @@ class ThermalBattery(hass.Hass):
                 "unplanned_min": round(s.get("unplanned_min", 0.0), 1),
                 "budget": s["budget"], "target": round(self._target(s), 1),
                 "slab_need": s.get("slab_need"),
+                "capacity_limited": bool(s.get("capped")),
+                "margin_c": s.get("margin"),
                 "probe_q": round(s.get("probe_q", 0.0), 1),
                 "k": round(self.k[z["name"]], 4),
                 "charging": bool(s["session"]), "done": s["done"],

@@ -52,24 +52,49 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
   capped (can't get its full charge), the ECO-600 tank target is raised
   toward `temp`, never more than `max_ahead_c` above the tank so the
   backup's differential can't trip. It is put back to `normal` when no
-  capped zone is charging, on home mode, backup, window end or reload, and
-  retried every 5 min until the ECO-600 reads it back. Events:
-  `tank_target`, `tank_restore`, `tank_unowned_boost`.
+  capped zone is charging, on home mode, backup, window end, reload, or
+  when anything it depends on can't be read. Raises go out at most once
+  per 5 min; restores are never held back. Events: `tank_target`,
+  `tank_restore`, `tank_unowned_boost`.
   - *Lag cap.* The ECO-600 fires the electric backup when its backup lag
-    (`lag_entity`, read each time, never written) runs out with the 2nd
-    HP stage on and the tank short of target. A boost ends
-    `restore_margin_min` (15) before that, timed from the 2nd stage
-    (`stage2_entity`) turning on, and doesn't start or restart inside that
-    margin. No boost while the stage or the lag can't be read.
-  - *Restore debt.* Kv `tank_boost` records the debt (entity, normal value)
-    before every raise, so a crash, reload, config change or disabled boost
-    still restores it. At startup, before any other work, an owed restore
-    is sent, and a target above `normal` with no record of ours is
-    restored and logged (`tank_unowned_boost`). `terminate` sends the
-    restore but keeps the debt until a later start reads it back. A
-    pending restore blocks re-boosting and keeps `quiesced` false; one
-    unconfirmed for `restore_alert_min` (10) alerts once per incident
-    (across reloads) and sends "recovered" when it's read back.
+    (`lag_entity`, in min, read each time, never written) runs out with
+    the 2nd HP stage on and the tank short of target. A 2nd-stage run is
+    timed from the last tick the stage (`stage2_entity`) was seen off (HA's
+    `last_changed` is not used); the budget only resets when the app sees
+    it off. If the app's first sight of the stage is "on" with no earlier
+    off on record, the start is unknown and there's no boost. The last off
+    is persisted every 5 min, so after a restart it's a lower bound.
+    Boost ends while more than `restore_margin_min` (15) + one tick is
+    left, and doesn't start inside that. No boost (and a running one is
+    restored) when the stage, its start or the lag (non-numeric, <= 0,
+    infinite or not in min) can't be trusted.
+  - *Guarantee.* With the app running, the first restore is sent at least
+    `restore_margin_min` before the earliest moment the lag can expire, and
+    it's re-sent every 5 min while the target doesn't read normal (3 sends
+    within the 15 min). The stage reading lags the ECO-600 by up to one HBX
+    poll (60 s at BDL), which comes out of that margin. If the app or
+    AppDaemon is down, nothing is sent until it starts.
+  - *Restore.* Every restore sends `normal`, whatever the target reads (a
+    raise still in flight may land later). The HBX integration shows a
+    written value at once and for max(2 x scan interval, 120 s), then the
+    controller's own value, so the debt clears only on a normal read
+    `restore_settle_min` (15) after the last write of either kind; a
+    non-normal read re-sends every 5 min. The tank path is its own
+    callback, registered first at start, and runs before (and apart from)
+    every other check, so a failed read or a zone crash can't block it.
+  - *Restore debt.* Kv `tank_boost` records the debt (entity, normal value,
+    last raise) before every raise, so a crash, reload, config change or
+    disabled boost still restores it. At startup, before any other work,
+    an owed restore is re-sent. With boost enabled and no debt, a target
+    above `normal` with no record of ours is restored and logged
+    (`tank_unowned_boost`); until the target can be read that check stays
+    pending, boost is blocked and `quiesced` is false. `terminate` sends
+    the restore but keeps the debt for the next start. A pending restore
+    blocks re-boosting and keeps `quiesced` false. Alert (once per
+    incident, across reloads): the target still isn't normal
+    `restore_alert_min` (10) into a restore, or isn't confirmed 10 min
+    after settle; plus the 2 min problem hold (longer within 5 min of
+    start). "Recovered" is sent when it's confirmed.
 - **Backstop.** Outside charging, thermostats sit at `away_setpoint` (12 °C).
   Any heat they add on their own is recorded as **unplanned**.
 - **Grading** happens every morning at `grade_time` and covers the previous
@@ -248,10 +273,12 @@ Nights the model wasn't predicting don't count: home mode, manual
 setpoints, overrides during a charge, partial cycles, too few night
 samples, or home mode within `margin.home_settle_h` (48 h) before the
 decision (the slab state is off for about a day after a home week). The
-reason is stored in `decisions.excluded` ('' = counted, NULL = not yet
-classified and not counted). Each start classifies any scored rows still
-NULL in one transaction, after the tank-target recovery; a failure is
-logged and doesn't stop the app.
+reason is stored in `decisions.excluded` ('' = counted, NULL = unknown,
+not counted). A night is only counted when its cycle was graded and the
+app saw away mode (no home sample, and away samples covering at least
+`min_sample_coverage` of the span); missing history stays NULL. Each start
+classifies any scored rows still NULL in one transaction, after the
+tank-target recovery; a failure is logged and doesn't stop the app.
 `tools/margin_backtest.py` replays margin variants over the DB.
 The default history is seven days so recent errors are not diluted by old,
 mild nights. The quantile rounds upward between observed ranks, rather than
@@ -319,7 +346,7 @@ restarts don't send pushes. Each push is also logged as a
 - `sensor.thermal_battery_status`: `dry_run` / `idle` / `charging` / `home`.
   Attribute `quiesced` is true once home mode has ended every session, every
   setpoint restore is confirmed and the tank target is read back at normal
-  (`tank_restore_owed` false).
+  (`tank_restore_owed` false, `tank_reconcile_pending` false).
   [bdl_modes](https://github.com/sslivins/appdaemon-bdl-modes) waits for it
   before writing thermostats.
   Attributes include the plan, window, observed `charge_duty`, and the

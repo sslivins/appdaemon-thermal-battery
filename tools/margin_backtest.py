@@ -50,6 +50,10 @@ VARIANTS = [
 ]
 
 
+SAMPLE_S = 60          # app sample_s
+MIN_COVERAGE = 0.5     # app min_sample_coverage
+
+
 def load(db, since):
     rows = db.execute(
         "SELECT d.cycle_id, d.zone, d.issued_ts, d.target, d.capped,"
@@ -66,6 +70,7 @@ def load(db, since):
             "capped": bool(capped), "l0": l0, "lw": lw, "err": hind - act,
             "act": act, "reasons": [r.strip() for r in (reason or "").split(";")],
             "eval": cid >= since, "ce": cycle_end(cid),
+            "graded": reason is not None,
         })
     return out
 
@@ -99,6 +104,16 @@ def home_before(db, zone, issued, hours, ce):
         " LIMIT 1", (zone, issued - hours * 3600, ce)).fetchone())
 
 
+def away_covered(db, zone, issued, hours, ce):
+    """Enough away samples to call the span away (absent history is
+    unknown, not away) - as ThermalBattery._margin_exclusion."""
+    t0 = issued - hours * 3600
+    n = db.execute(
+        "SELECT COUNT(*) FROM samples WHERE zone=? AND ts>=? AND ts<? AND"
+        " away IS NOT NULL", (zone, t0, ce)).fetchone()[0]
+    return n * SAMPLE_S / max(1.0, ce - t0) >= MIN_COVERAGE
+
+
 def run(db, rows, variant):
     name, exclude, settle, q, days, fill, mx = variant[:7]
     min_n = variant[7] if len(variant) > 7 else 5
@@ -107,6 +122,9 @@ def run(db, rows, variant):
         r["excl"] = base or (
             "home before" if home_before(db, r["zone"], r["issued"], settle,
                                          r["ce"])
+            else "unknown" if not r["graded"] or (
+                settle > 0 and not away_covered(db, r["zone"], r["issued"],
+                                                settle, r["ce"]))
             else "")
         # same scored nights for every variant: the strictest exclusion
         r["skip"] = bool(base or home_before(db, r["zone"], r["issued"],

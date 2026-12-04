@@ -35,6 +35,7 @@ recovery.
 
 import datetime as dt
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -58,7 +59,7 @@ OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 SP_TOL = 0.3  # setpoint comparison tolerance (C)
 TANK_TOL = 0.25  # tank target read-back tolerance (C)
 TANK_RETRY_S = 300  # re-send an unconfirmed tank target write after this
-STAGE2_MAX_S = 6 * 3600  # a remembered stage-2 start older than this is stale
+LAG_UNITS = ("min",)  # backup lag units we understand (HBX reports min)
 # Bump when the slab model's units/inputs change: older fits refit at start.
 SLAB_FIT_VERSION = 2
 
@@ -93,6 +94,8 @@ def _parse_iso(v):
 class ThermalBattery(hass.Hass):
     _has_excluded = False   # decisions.excluded exists (set at start)
     _tb = None              # tank boost state (kv tank_boost)
+    _reconcile_pending = False  # unowned-boost check not done yet
+    _s2_off_seen = None     # last tick the 2nd HP stage read off
 
     # ================================================================ setup ==
     def initialize(self):
@@ -164,14 +167,20 @@ class ThermalBattery(hass.Hass):
         self.boost_ahead = float(tb.get("max_ahead_c", 6.0))
         # The ECO-0600 fires the electric backup when its backup lag runs
         # out with the 2nd HP stage still on (tank short of target). A boost
-        # keeps the stages running, so it must be over - target restored
-        # and confirmed - restore_margin_min before the lag can expire,
-        # timed from the 2nd stage turning on. No boost while the stage or
-        # the lag can't be read.
+        # keeps the stages running, so it must be over - restore sent, then
+        # re-sent every 5 min - restore_margin_min before the lag can expire,
+        # timed from the last tick the 2nd stage was seen off. No boost
+        # while the stage, its start or the lag can't be trusted.
         self.stage2_entity = tb.get("stage2_entity")
         self.lag_entity = tb.get("lag_entity")
         self.restore_margin_s = float(tb.get("restore_margin_min", 15)) * 60
-        # A restore not confirmed after this long alerts (once).
+        # A restore only counts once the target reads normal this long
+        # after the last write: the HBX integration shows a written value
+        # for max(2 x scan, 120 s) before the controller's own value, and a
+        # raise still in flight can land after a restore.
+        self.restore_settle_s = float(tb.get("restore_settle_min", 15)) * 60
+        # Alert (once) when the target still isn't normal this long into a
+        # restore, or isn't confirmed this long after settle.
         self.restore_alert_s = float(tb.get("restore_alert_min", 10)) * 60
         self.override_grace_s = float(a.get("override_grace_s", 120))
 
@@ -287,7 +296,7 @@ class ThermalBattery(hass.Hass):
         self._db = sqlite3.connect(self.db_path, check_same_thread=False)
         self._problems = {}
         self._pending = {}
-        self._t_start = time.time()
+        self._t_start = self._time()
         # A problem must persist this long before it alerts, longer just
         # after startup (e.g. HA restart: ESPHome sensors reconnect late).
         self.problem_confirm_s = float(a.get("problem_confirm_s", 120))
@@ -297,9 +306,12 @@ class ThermalBattery(hass.Hass):
         self._init_kv()
         self._tb = self._tb_load()
         try:
-            self._tank_reconcile(time.time())
+            self._tank_reconcile(self._time())
         except Exception as exc:  # noqa: BLE001
             self.log("tank reconcile failed: %s" % exc, level="ERROR")
+        # Its own callback, registered before any optional startup work, so
+        # nothing below (or a failing tick) can stop a restore.
+        self.run_every(self._tank_tick, "now+5", self.tick_s)
         self._init_db()
         self._has_excluded = False
         try:
@@ -335,8 +347,11 @@ class ThermalBattery(hass.Hass):
             self.dry_run, sorted(self.live_zones), [z["name"] for z in self.zones],
             {n: round(v, 3) for n, v in self.k.items()}))
 
-        self._refresh_weather({})
-        self._startup_cycle()
+        try:
+            self._refresh_weather({})
+            self._startup_cycle()
+        except Exception as exc:  # noqa: BLE001
+            self.log("startup planning failed: %s" % exc, level="ERROR")
         self._recover_stuck_setpoints()
         self._started = True
         if self.slab_enabled:
@@ -362,7 +377,7 @@ class ThermalBattery(hass.Hass):
             if (self._tb or {}).get("owe"):
                 # Dispatch only: the debt stays persisted and the next
                 # start confirms (or retries) it.
-                self._tank_restore_dispatch(time.time(), "terminate")
+                self._terminate_restore(self._time())
         except Exception as exc:  # noqa: BLE001
             self.log("terminate tank restore failed: %s" % exc, level="ERROR")
         try:
@@ -468,21 +483,37 @@ class ThermalBattery(hass.Hass):
     def _margin_exclusion(self, cycle_id, zone, issued, ce):
         """-> why this decision's hindcast error shouldn't feed the margin,
         or '' if it should. Home mode counts from home_settle_h before the
-        decision through the end of the graded cycle."""
+        decision through the end of the graded cycle.
+        -> None (unknown: stays unclassified, never counted) when the
+        cycle has no grade row, or when no home sample was seen and the
+        away samples don't cover min_sample_coverage of that span (absent
+        history is not proof of away)."""
+        t0 = int(issued - self.margin_settle_h * 3600)
         with self._db_lock:
             r = self._db.execute(
                 "SELECT reason FROM cycles WHERE cycle_id=? AND zone=?",
                 (cycle_id, zone)).fetchone()
             home = self._db.execute(
                 "SELECT 1 FROM samples WHERE zone=? AND ts>=? AND ts<? AND"
-                " away=0 LIMIT 1", (zone, int(issued - self.margin_settle_h
-                                              * 3600), int(ce))).fetchone()
+                " away=0 LIMIT 1", (zone, t0, int(ce))).fetchone()
+            seen = 0 if home else self._db.execute(
+                "SELECT COUNT(*) FROM samples WHERE zone=? AND ts>=? AND"
+                " ts<? AND away IS NOT NULL", (zone, t0, int(ce))).fetchone()[0]
+        if r is None:
+            return None
         why = tb_slab.margin_exclusion(
-            [s.strip() for s in ((r and r[0]) or "").split(";")])
-        if home and "home mode" not in why:
-            why = "; ".join(x for x in (why, "home mode within %.0fh"
-                                        % self.margin_settle_h) if x)
-        return why
+            [s.strip() for s in (r[0] or "").split(";")])
+        if home:
+            if "home mode" not in why:
+                why = "; ".join(x for x in (why, "home mode within %.0fh"
+                                            % self.margin_settle_h) if x)
+            return why
+        if why:
+            return why      # excluded anyway
+        span = max(1.0, ce - t0)
+        if seen * self.sample_s / span < self.min_sample_coverage:
+            return None
+        return ""
 
     def _migrate_margin(self):
         """Add decisions.excluded if missing and classify every scored row
@@ -508,9 +539,13 @@ class ThermalBattery(hass.Hass):
                     tzinfo=self.tz) + dt.timedelta(days=1)
             except ValueError:
                 continue
-            updates.append((self._margin_exclusion(cid, zone, issued,
-                                                   ce.timestamp()),
-                            cid, zone))
+            why = self._margin_exclusion(cid, zone, issued, ce.timestamp())
+            if why is not None:     # unknown stays NULL (retried next start)
+                updates.append((why, cid, zone))
+        if rows and len(updates) < len(rows):
+            self.log("margin backfill: %d of %d scored nights left"
+                     " unclassified (no grade or no away history)"
+                     % (len(rows) - len(updates), len(rows)))
         if not updates:
             return
         with self._db_lock:
@@ -612,7 +647,7 @@ class ThermalBattery(hass.Hass):
         val = _num(st.get("state"))
         ts = _parse_iso(st.get("last_reported")) or _parse_iso(
             st.get("last_updated"))
-        age = (time.time() - ts) if ts else None
+        age = (self._time() - ts) if ts else None
         return val, age
 
     def _climate(self, z):
@@ -1627,11 +1662,6 @@ class ThermalBattery(hass.Hass):
                               % exc)
         else:
             self._set_problem("tick", False)
-        # Own path: zone/planning failures above can't skip a restore.
-        try:
-            self._tank_boost(time.time())
-        except Exception as exc:  # noqa: BLE001
-            self.log("tank boost failed: %s" % exc, level="ERROR")
 
     def _tick_inner(self):
         live = self.live
@@ -1978,15 +2008,21 @@ class ThermalBattery(hass.Hass):
             active += add
 
     # ========================================================== tank boost ==
-    # State (kv "tank_boost"), persisted before every write so a crash or
-    # reload can't strand a raised ECO-0600 tank target:
-    #   owe        a raise was (or may have been) dispatched; restore owed
-    #   entity     the target entity written (config changes can't strand it)
-    #   normal     the value to restore
-    #   restoring  restore in progress (inhibits any re-boost)
-    #   set        [value, ts] of the last write (retry pacing)
+    # kv "tank_boost", written before every ECO-0600 write:
+    #   owe        a raise was (or may have been) sent: a restore is owed
+    #   entity, normal   what to restore (config changes can't strand it)
+    #   raise      [value, ts] of the last raise sent
+    #   restoring  restore in progress (blocks any raise)
+    #   restore_ts last restore sent in this restore (None = send one now)
     #   restore_since / alerted   unresolved-restore alerting (once)
-    #   stage2_on  when the 2nd HP stage was first seen on
+    #   s2         2nd-stage tracking {state, on, off_seen}
+    # The HBX integration shows a written value optimistically for
+    # max(2 x scan interval, 120 s), then the controller's own value, so a
+    # restore only counts once the target reads normal restore_settle_min
+    # after the last write of either kind.
+    def _time(self):
+        return time.time()
+
     def _tb_load(self):
         st = self._kv_get("tank_boost")
         if st is None:
@@ -1999,11 +2035,12 @@ class ThermalBattery(hass.Hass):
         if st.get("owe") and not st.get("entity"):
             self.log("tank restore owed but no target entity on record;"
                      " dropping it", level="ERROR")
-            st = {"owe": False}
+            st = {"owe": False, "s2": st.get("s2")}
         if st.get("owe") and st.get("alerted"):
             # alerted before the reload: keep the incident open silently so
             # confirmation sends "recovered" and nothing re-alerts
             self._problems["tank_restore"] = self._restore_msg(st, None)
+        st.setdefault("s2", None)
         return st
 
     def _tb_save(self):
@@ -2015,146 +2052,219 @@ class ThermalBattery(hass.Hass):
                    else "%.1f" % cur, float(st.get("normal") or 0)))
 
     def _tank_reconcile(self, now):
-        """Startup, before anything else: put back a target we may have
-        left raised, or one that looks boosted with no record of ours."""
+        """Startup, before anything else: send back a target we may have
+        left raised. Every start re-sends it - an earlier send may have
+        been overtaken by a late raise."""
         st = self._tb
+        self._reconcile_pending = False
         if st.get("owe"):
             self.log("startup: tank target restore owed (%s -> %.1f)"
                      % (st.get("entity"), float(st.get("normal"))),
                      level="WARNING")
-            self._tank_restore_dispatch(now, "startup")
+            self._begin_restore(now)
+            self._restore_step(now)
             return
-        if not self.boost_enabled:
-            return
+        if self.boost_enabled:
+            # look for a boosted target with no record of ours; stays
+            # pending (quiesced false, no boost) until the target reads
+            self._reconcile_pending = True
+            self._check_unowned(now)
+
+    def _check_unowned(self, now):
         cur, _ = self._read(self.boost_entity)
-        if cur is not None and cur > self.boost_normal + TANK_TOL:
-            self.log("startup: %s is %.1f (normal %.1f) with no boost of"
-                     " ours on record - restoring"
-                     % (self.boost_entity, cur, self.boost_normal),
+        if cur is None:
+            return
+        self._reconcile_pending = False
+        if cur > self.boost_normal + TANK_TOL:
+            self.log("%s is %.1f (normal %.1f) with no boost of ours on"
+                     " record - restoring" % (self.boost_entity, cur,
+                                              self.boost_normal),
                      level="WARNING")
             self._event(None, "tank_unowned_boost", "%.1f" % cur)
-            st.update(owe=True, entity=self.boost_entity,
-                      normal=self.boost_normal)
-            self._tank_restore_dispatch(now, "startup unowned")
+            self._tb.update(owe=True, entity=self.boost_entity,
+                            normal=self.boost_normal)
+            self._begin_restore(now)
+            self._restore_step(now)
 
-    def _tank_restore_dispatch(self, now, why):
-        """Send the normal target. The debt stays until _restore_step reads
-        it back."""
+    def _begin_restore(self, now):
         st = self._tb
         if not st.get("restoring"):
             st.update(restoring=True, restore_since=now, alerted=False)
-        st["set"] = [float(st["normal"]), now]
+        st["restore_ts"] = None     # always send a fresh normal command
         self._tb_save()
-        self._set_tank_target(st["entity"], float(st["normal"]),
-                              "restore (%s)" % why)
+
+    def _terminate_restore(self, now):
+        """Dispatch only; the debt stays and the next start re-sends and
+        confirms."""
+        self._begin_restore(now)
+        self._tb["restore_ts"] = now
+        self._tb_save()
+        self._set_tank_target(self._tb["entity"], float(self._tb["normal"]),
+                              "restore (terminate)")
 
     def _restore_step(self, now):
+        """Send the normal target (first call, then every TANK_RETRY_S while
+        it doesn't read normal); clear the debt only on a normal read taken
+        restore_settle_s after the last raise and the last restore."""
         st = self._tb
         normal = float(st["normal"])
-        cur, _ = self._read(st["entity"])
-        if cur is not None and abs(cur - normal) < TANK_TOL:
+        try:
+            cur, _ = self._read(st["entity"])
+        except Exception as exc:  # noqa: BLE001
+            self.log("tank target read failed: %s" % exc, level="WARNING")
+            cur = None
+        ok = cur is not None and abs(cur - normal) < TANK_TOL
+        sent = st.get("restore_ts")
+        raised = (st.get("raise") or [None, 0])[1]
+        if (ok and sent is not None
+                and now >= max(sent, raised) + self.restore_settle_s):
             self._event(None, "tank_restore", "confirmed %.1f" % cur)
-            self._tb = {"owe": False, "stage2_on": st.get("stage2_on")}
+            self._tb = {"owe": False, "s2": st.get("s2")}
             self._tb_save()
-            self._set_problem("tank_restore", False)
+            try:
+                self._set_problem("tank_restore", False)
+            except Exception as exc:  # noqa: BLE001
+                self.log("recovery notice failed: %s" % exc, level="ERROR")
             return
-        if now - float(st.get("restore_since") or now) >= self.restore_alert_s:
-            msg = self._restore_msg(st, cur)
-            if st.get("alerted"):
-                self._problems["tank_restore"] = msg
-            else:
-                self._set_problem("tank_restore", True, msg)
-                if "tank_restore" in self._problems:
-                    st["alerted"] = True
-                    self._tb_save()
-        last = st.get("set")
-        if (last and abs(last[0] - normal) < TANK_TOL
-                and now - last[1] < TANK_RETRY_S):
-            return    # wait for the write to show up
-        self._tank_restore_dispatch(now, "retry" if last and abs(
-            last[0] - normal) < TANK_TOL else "boost over")
+        if sent is None or (not ok and now - sent >= TANK_RETRY_S):
+            st["restore_ts"] = now
+            self._tb_save()
+            try:
+                self._set_tank_target(st["entity"], normal, "restore")
+            except Exception as exc:  # noqa: BLE001
+                # it may still land; read-back decides, retry in 5 min
+                self.log("tank restore write failed: %s" % exc,
+                         level="ERROR")
+        try:
+            # alert: still not normal restore_alert_s in, or not confirmed
+            # restore_alert_s after it could have been (+ problem hold)
+            el = now - float(st.get("restore_since") or now)
+            if ((el >= self.restore_alert_s and not ok)
+                    or el >= self.restore_alert_s + self.restore_settle_s):
+                msg = self._restore_msg(st, cur)
+                if st.get("alerted"):
+                    self._problems["tank_restore"] = msg
+                else:
+                    self._set_problem("tank_restore", True, msg)
+                    if "tank_restore" in self._problems:
+                        st["alerted"] = True
+                        self._tb_save()
+        except Exception as exc:  # noqa: BLE001
+            self.log("restore alert failed: %s" % exc, level="ERROR")
 
     def _track_stage2(self, now):
-        """-> 'on' / 'off' / None (unknown). Remembers when it came on:
-        HA's last_changed, or our own earlier sighting if that's older
-        (an HA restart moves last_changed forward)."""
-        st = self._tb
+        """-> 'on' / 'off' / None (unknown or no trustworthy start).
+        A stage-2 run starts at the last tick it was seen off; the budget
+        only resets on an observed off. A start we can't vouch for (first
+        sight is 'on', no earlier off on record) means no boost."""
         if not self.stage2_entity:
             return None
-        s = self.get_state(self.stage2_entity, attribute="all") or {}
-        state = s.get("state")
+        st = self._tb
+        s2 = st.get("s2") or {}
+        state = (self.get_state(self.stage2_entity, attribute="all")
+                 or {}).get("state")
         if state == "off":
-            if st.get("stage2_on") is not None:
-                st["stage2_on"] = None
+            self._s2_off_seen = now
+            # persist on the transition and every few minutes, so after a
+            # restart the last off on record is a recent lower bound
+            if (s2.get("state") != "off" or s2.get("on") is not None
+                    or now - float(s2.get("off_seen") or 0) >= TANK_RETRY_S):
+                st["s2"] = {"state": "off", "on": None, "off_seen": now}
                 self._tb_save()
             return "off"
         if state != "on":
             return None
-        lc = _parse_iso(s.get("last_changed"))
-        on = min(now, lc) if lc else now
-        old = st.get("stage2_on")
-        if old is not None and now - old < STAGE2_MAX_S:
-            on = min(on, old)
-        if on != old:
-            st["stage2_on"] = on
+        if s2.get("on") is None:
+            off = getattr(self, "_s2_off_seen", None) or s2.get("off_seen")
+            if off is None:
+                return None
+            st["s2"] = {"state": "on", "on": min(off, now),
+                        "off_seen": s2.get("off_seen")}
             self._tb_save()
         return "on"
 
-    def _boost_remaining(self, now, stage):
-        """-> seconds of boost left before it must be over (restore_margin
-        before the ECO-0600 backup lag can expire), or None if the stage or
-        the lag can't be read."""
+    def _lag_left(self, now, stage):
+        """-> seconds until the ECO-0600 backup lag can expire, or None if
+        the stage, the lag or its unit can't be trusted."""
         if stage is None or not self.lag_entity:
             return None
-        lag, _ = self._read(self.lag_entity)
-        if lag is None or lag <= 0:
+        s = self.get_state(self.lag_entity, attribute="all") or {}
+        lag = _num(s.get("state"))
+        unit = (s.get("attributes") or {}).get("unit_of_measurement")
+        if (lag is None or not math.isfinite(lag) or lag <= 0
+                or unit not in LAG_UNITS):
             return None
-        budget = lag * 60 - self.restore_margin_s
         if stage == "off":
-            return budget
-        return self._tb["stage2_on"] + budget - now
+            return lag * 60
+        return self._tb["s2"]["on"] + lag * 60 - now
 
-    def _tank_boost(self, now):
-        """Own path from _tick: raise the tank target while a capped slab
-        charge runs (within the backup-lag cap), restore it otherwise."""
-        st = self._tb
+    def _boost_want(self, now):
+        """-> the tank target to ask for, or None (no boost). Any failed
+        read makes the boost ineligible."""
         stage = self._track_stage2(now)
-        if st.get("restoring"):
-            self._restore_step(now)
-            return
-        want = None
         live = self.live
-        if (self.boost_enabled and live and self._is_away()
+        if not (self.boost_enabled and live and self._is_away()
                 and not self._backup_on() and self._in_window(now)
                 and any(zs["session"] and not zs["session"].get("probe")
                         and zs.get("capped")
                         for zs in live["zones"].values())):
-            left = self._boost_remaining(now, stage)
-            if left is not None and left > 0:
-                tank, age = self._read(self.boost_tank_entity)
-                if tank is not None and age is not None and age < 900:
-                    want = max(self.boost_normal,
-                               min(self.boost_temp, tank + self.boost_ahead))
-        if want is None or want <= self.boost_normal:
+            return None
+        left = self._lag_left(now, stage)
+        # over (restore sent) restore_margin before the lag can expire,
+        # even if the next tick is a full tick_s away
+        if left is None or left <= self.restore_margin_s + self.tick_s:
+            return None
+        tank, age = self._read(self.boost_tank_entity)
+        if tank is None or age is None or age >= 900:
+            return None
+        want = max(self.boost_normal, min(self.boost_temp,
+                                          tank + self.boost_ahead))
+        return want if want > self.boost_normal + TANK_TOL else None
+
+    def _tank_tick(self, kwargs):
+        try:
+            self._tank_boost(self._time())
+        except Exception as exc:  # noqa: BLE001
+            self.log("tank boost failed: %s" % exc, level="ERROR")
+
+    def _tank_boost(self, now):
+        """Restore first and on its own; then (re)evaluate the boost."""
+        st = self._tb
+        if st.get("restoring"):
+            self._restore_step(now)
+            try:
+                self._track_stage2(now)    # keep watching for an off
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        if self._reconcile_pending:
+            self._check_unowned(now)
+            if self._reconcile_pending or self._tb.get("restoring"):
+                return
+        try:
+            want = self._boost_want(now)
+        except Exception as exc:  # noqa: BLE001
+            self.log("tank boost check failed: %s" % exc, level="WARNING")
+            want = None
+        if want is None:
             if st.get("owe"):
-                st.update(restoring=True, restore_since=now, alerted=False)
-                self._tb_save()
+                self._begin_restore(now)
                 self._restore_step(now)
             return
+        last = st.get("raise")
+        if st.get("owe") and last and now - last[1] < TANK_RETRY_S:
+            return    # at most one raise per TANK_RETRY_S
         cur, _ = self._read(self.boost_entity)
-        if cur is not None and st.get("owe") and abs(cur - want) < (
+        if st.get("owe") and cur is not None and abs(cur - want) < (
                 TANK_TOL if want >= self.boost_temp else 1.0):
             return    # close enough while stepping up
-        last = st.get("set")
-        if (st.get("owe") and last and abs(last[0] - want) < TANK_TOL
-                and now - last[1] < TANK_RETRY_S):
-            return    # wait for the write to show up
-        # intent first: a crash after the write still restores
+        # intent first: a crash or a late landing still gets restored
         st.update(owe=True, entity=self.boost_entity,
-                  normal=self.boost_normal, set=[want, now])
+                  normal=self.boost_normal)
+        st["raise"] = [want, now]
         self._tb_save()
         self._set_tank_target(self.boost_entity, want, "tank %s" % (
-            "-" if tank is None else "%.1f" % tank))
+            "-" if cur is None else "now %.1f" % cur))
 
     def _set_tank_target(self, entity, value, why):
         self.call_service("number/set_value", entity_id=entity,
@@ -2166,7 +2276,8 @@ class ThermalBattery(hass.Hass):
         return (not self._is_away()
                 and not any(s["session"] for s in live["zones"].values())
                 and not any(s["restore"] for s in live["zones"].values())
-                and not (self._tb or {}).get("owe"))
+                and not (self._tb or {}).get("owe")
+                and not self._reconcile_pending)
 
     def _supervise(self, z, zs, c, away, backup, now):
         name = z["name"]
@@ -2287,7 +2398,7 @@ class ThermalBattery(hass.Hass):
             if key in self._problems:
                 self._problems[key] = message
                 return
-            now = time.time()
+            now = self._time()
             first = self._pending.setdefault(key, now)
             hold = max(self.problem_confirm_s,
                        self._t_start + self.startup_grace_s - first)
@@ -2456,6 +2567,7 @@ class ThermalBattery(hass.Hass):
         self._pub(b + "/status/attr", {
             "quiesced": quiesced,
             "tank_restore_owed": bool((self._tb or {}).get("owe")),
+            "tank_reconcile_pending": bool(self._reconcile_pending),
             "cycle_id": live["cycle_id"], "partial": live.get("partial"),
             "plan_hdh": live.get("plan_hdh"),
             "plan_solar_kwh_m2": live.get("plan_solar"),

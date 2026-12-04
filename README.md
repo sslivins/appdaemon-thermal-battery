@@ -55,6 +55,15 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
   capped zone is charging, on home mode, backup, window end or reload, and
   retried until the ECO-600 confirms. Events: `tank_target`,
   `tank_restore`.
+  With `backup_diff_entity` set, the ECO-600 backup differential is raised
+  to `backup_diff_c` (15 °C) and confirmed before the target goes up, and
+  put back after the target restore is confirmed, retried every 5 min (a
+  problem after 3 failed restores). The normal value is read from the
+  entity before each boost (never while boosted, `backup_diff_normal` if
+  unreadable) and kept in kv `boost_diff`, so a reload or crash still
+  restores it; `terminate` writes both back. Events: `backup_diff`,
+  `backup_diff_boost`, `backup_diff_restore`. The ECO-600's backup lag
+  timer (30 min after the 2nd stage) is separate and not touched.
 - **Backstop.** Outside charging, thermostats sit at `away_setpoint` (12 °C).
   Any heat they add on their own is recorded as **unplanned**.
 - **Grading** happens every morning at `grade_time` and covers the previous
@@ -229,6 +238,13 @@ The margin covers the model's own error: per zone, the `margin.quantile` of
 `margin.days`, kept in `[0, margin.max_c]` (`margin.default_c` until a zone
 has `margin.min_n` scored nights). Overshoot for `k` learning is judged
 against the same raised aim.
+Nights the model wasn't predicting don't count: home mode, manual
+setpoints, overrides during a charge, partial cycles, too few night
+samples, or home mode within `margin.home_settle_h` (48 h) before the
+decision (the slab state is off for about a day after a home week). The
+reason is stored in `decisions.excluded` ('' = counted); rows scored
+before the column existed are classified once at startup.
+`tools/margin_backtest.py` replays margin variants over the DB.
 The default history is seven days so recent errors are not diluted by old,
 mild nights. The quantile rounds upward between observed ranks, rather than
 selecting a smaller error. This is a bounded error allowance, not a claim
@@ -294,7 +310,8 @@ restarts don't send pushes. Each push is also logged as a
 
 - `sensor.thermal_battery_status`: `dry_run` / `idle` / `charging` / `home`.
   Attribute `quiesced` is true once home mode has ended every session, every
-  setpoint restore is confirmed and the tank boost is back to normal.
+  setpoint restore is confirmed and the tank boost (target and backup
+  differential) is back to normal.
   [bdl_modes](https://github.com/sslivins/appdaemon-bdl-modes) waits for it
   before writing thermostats.
   Attributes include the plan, window, observed `charge_duty`, and the
@@ -317,6 +334,7 @@ SQLite `thermal_battery.db` in the app directory has these tables:
 - `predictions`: shadow predictor output and scores (`model_low`,
   `slab_low`, `slab_t`)
 - `decisions`: shadow charge decision at window open and its grade
+  (`excluded`: why it's kept out of the margin)
 - `loop_calls`: per heat call, the return dip, dip time, loop transit time
   and plateau
 - `cycles`: one graded row per zone per day

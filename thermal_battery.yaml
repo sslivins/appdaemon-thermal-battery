@@ -34,13 +34,17 @@ thermal_battery:
   # Slab charges are sized to target_low + margin. Per zone, margin = this
   # quantile of how optimistic the model's hindcast lows were vs the actual
   # lows (hind_low - actual_low) over the last `days`, kept in [0, max_c];
-  # default_c until a zone has min_n scored nights.
+  # default_c until a zone has min_n scored nights. Nights the model wasn't
+  # predicting don't count: home mode (or home mode within home_settle_h
+  # before the decision), manual setpoints, overrides, partial cycles and
+  # nights with too few samples (decisions.excluded says why).
   margin:
     quantile: 0.9
     days: 7                # respond to recent model error rather than old mild nights
     min_n: 5
     default_c: 0.5
     max_c: 1.0
+    home_settle_h: 48      # slab state is off for ~a day after a home week
   overshoot_deadband_c: 0.5 # low above target+this (and no backstop) => overshoot
   overshoot_frac_per_c: 0.15
   unplanned_eps: 20         # C*min of backstop heat treated as "none"
@@ -66,8 +70,13 @@ thermal_battery:
   backup_cooldown_min: 20
   # Raise the ECO-600 tank target while a live zone charges and the slab
   # model says it can't get its full charge at the normal tank temperature.
-  # Stepped up to stay within max_ahead_c of the tank (the backup fires at
-  # 8 C below target for 30 min); put back to `normal` afterwards.
+  # Stepped up to stay within max_ahead_c of the tank; put back to `normal`
+  # afterwards. The ECO-600 fires the backup when target - tank exceeds its
+  # backup differential (8 C) or 30 min (backup lag) after the 2nd stage,
+  # so while boosting the differential is raised to backup_diff_c (confirmed
+  # before the target goes up) and restored after the target is back.
+  # 15 C: stepping keeps target - tank <= ~7 C; at the full 35 C target the
+  # backup still fires below a 20 C tank, the same floor as 27.8 - 8.
   tank_boost:
     enabled: true
     target_entity: number.aeco_1988_hot_tank_target_temperature
@@ -75,6 +84,9 @@ thermal_battery:
     normal: 27.8
     temp: 35.0
     max_ahead_c: 6.0
+    backup_diff_entity: number.aeco_1988_backup_differential
+    backup_diff_c: 15.0
+    backup_diff_normal: 8.0   # fallback if the entity can't be read first
 
   learn_alpha: 0.3          # k += alpha * (k_obs - k)
   max_step_frac: 0.25       # max daily k change

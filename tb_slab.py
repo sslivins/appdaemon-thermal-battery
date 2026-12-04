@@ -413,6 +413,20 @@ def error_margin(errors, quantile, min_n, default, maximum):
     rank = math.ceil(quantile * (len(errors) - 1))
     return min(maximum, max(0.0, errors[rank]))
 
+
+# Grade reasons that mean the night wasn't the model's to predict: the
+# house wasn't coasting on the plan (or we can't see the night).
+MARGIN_EXCLUDE = ("home mode", "manual setpoint", "override during charge",
+                  "partial cycle", "night samples")
+
+
+def margin_exclusion(reasons):
+    """-> '; '-joined reasons that keep a night's hindcast error out of the
+    margin, or '' if it counts."""
+    return "; ".join(r for r in reasons
+                     if any(r.startswith(p) for p in MARGIN_EXCLUDE))
+
+
 # ---------------------------------------------------------- decision ------
 def charge_rate(steps):
     """Typical heat per step (C*min) while the zone calls for a whole step:

@@ -100,16 +100,19 @@ thermal_battery:
       - binary_sensor.aeco_1988_hp_stage_1_running
       - binary_sensor.aeco_1988_hp_stage_2_running
     stage_start_delay_min: 5  # ECO call may precede both pumps by this much
-    stage_off_confirm_s: 60   # shorter pumps-off spells keep the old start
+    stage_off_confirm_s: 60   # a pumps-off spell moves the start only once
+                              # seen this long without a gap
     stage_mismatch_s: 120     # relays on, pumps not, longer -> no boost
     lag_entity: number.aeco_1988_backup_lag_time
     restore_margin_min: 15    # restore sent this long before the lag expires
     # HBX cloud poll interval. Readings count only if the target's
-    # last_poll attribute is <= 2 polls old. Needs hass_hbxcontrols >= 2.7.0
-    # (min/max/last_poll attributes; no boost without them).
+    # data_acquired_at attribute is <= 2 polls old. Needs hass_hbxcontrols
+    # >= 2.7.0 (polled_target / min / max / data_acquired_at attributes; no
+    # boost without them).
     hbx_poll_s: 60
-    # A restore is confirmed only by a normal read from an HBX poll taken
-    # (last_poll) this long after the last write (HBX shows a written
+    # A restore is confirmed only by a normal read from an HBX snapshot
+    # acquired (data_acquired_at: when the poll's request started) this
+    # long after the last write (HBX shows a written
     # value for max(2 x scan, 120 s) before the
     # controller's own; BDL polls every 60 s). Keep >= 2 x scan + scan.
     restore_settle_min: 15

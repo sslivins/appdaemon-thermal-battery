@@ -50,12 +50,13 @@ class FakeHA:
 
     The tank target write is two settings (MIN then MAX, as the
     integration does); the entity's state is the controller's computed
-    target (`computed` = which setting it follows) and its attributes
-    carry both settings plus the integration's last successful poll
-    (every `poll` s, frozen at `stall` when the feed stalls). With
-    `snapshot`, the target shows the controller as of that poll (a
-    landing after it isn't visible until the next poll). `partial`: MIN
-    is sent, MAX fails (no optimistic display). `no_mm`: an older
+    target (`computed` = which setting it follows). Its attributes are
+    one poll's snapshot, never optimistic: polled_target and both
+    settings as the controller had them when the poll's request started
+    (data_acquired_at; polls every `poll` s, frozen at `stall` when the
+    feed stalls), published `latency` s later. With `snapshot`, the
+    state too shows the controller as of that poll. `partial`: MIN is
+    sent, MAX fails (no optimistic display). `no_mm`: an older
     integration without the attributes.
 
     State changes record last_changed and fire listen_state callbacks
@@ -84,6 +85,8 @@ class FakeHA:
         self.snapshot = False
         self.poll = 60
         self.stall = None
+        self.latency = 0.0
+        self.mm_log = []     # (t, seq, part, value): the controller's history
         self._seq = 0
 
     def _changed(self, entity, old, new):
@@ -111,11 +114,34 @@ class FakeHA:
         self.attrs[entity] = attrs
         if entity == TARGET:
             self.mm = {"min": str(value), "max": str(value)}
+            self._log("min", value)
+            self._log("max", value)
         self._changed(entity, old, str(value))
+
+    def _log(self, part, value, t=None):
+        self._seq += 1
+        self.mm_log.append((self.now if t is None else t, self._seq, part,
+                            None if value is None else str(value)))
+
+    def acquired(self):
+        """Request start of the latest published poll."""
+        if self.stall is not None:
+            return self.stall
+        return self.poll_ts(self.now - self.latency)
+
+    def polled(self, at):
+        """The controller's MIN/MAX as of time `at`."""
+        out = {"min": None, "max": None}
+        for t, _, part, v in sorted(self.mm_log):
+            if t <= at:
+                out[part] = v
+        return out
 
     def set_mm(self, lo, hi):
         self.mm = {"min": None if lo is None else str(lo),
                    "max": None if hi is None else str(hi)}
+        self._log("min", lo)
+        self._log("max", hi)
         self.real[TARGET] = self.mm[self.computed]
         self.override.pop(TARGET, None)
 
@@ -123,10 +149,11 @@ class FakeHA:
         old = self.real.pop(entity, None)
         self._changed(entity, old, None)
 
-    def poll_ts(self):
+    def poll_ts(self, at=None):
+        at = self.now if at is None else at
         if self.stall is not None:
             return self.stall
-        return T0 + (self.now - T0) // self.poll * self.poll
+        return T0 + (at - T0) // self.poll * self.poll
 
     def _land(self):
         cut = self.poll_ts() if self.snapshot else self.now
@@ -137,6 +164,7 @@ class FakeHA:
             if e == TARGET:
                 for part in ([p[4]] if len(p) > 4 else ["min", "max"]):
                     self.mm[part] = v
+                    self._log(part, v, p[0])
                 self.real[e] = self.mm[self.computed]
             else:
                 self.real[e] = v
@@ -158,15 +186,16 @@ class FakeHA:
         s = {"state": v, "last_reported": iso(self.now),
              "last_changed": iso(self.lc.get(entity, T0 - 86400)),
              "attributes": dict(self.attrs.get(entity, {}))}
-        if entity == TARGET:
-            o = self.override.get(TARGET)
-            lo, hi = ((o[0], o[0]) if o and self.now < o[1]
-                      else (self.mm.get("min"), self.mm.get("max")))
-            if not self.no_mm:
-                s["attributes"].update(
-                    hot_tank_min_temp=None if lo is None else float(lo),
-                    hot_tank_max_temp=None if hi is None else float(hi),
-                    last_poll=iso(self.poll_ts()))
+        if entity == TARGET and not self.no_mm:
+            a = self.acquired()
+            mm = self.polled(a)
+            lo, hi = mm["min"], mm["max"]
+            pt = mm[self.computed]
+            s["attributes"].update(
+                polled_target=None if pt is None else float(pt),
+                hot_tank_min_temp=None if lo is None else float(lo),
+                hot_tank_max_temp=None if hi is None else float(hi),
+                data_acquired_at=iso(a))
         if attribute == "all":
             return s
         if attribute:
@@ -208,11 +237,13 @@ class FakeHA:
 
 def eco_ha():
     ha = FakeHA()
+    ha.now = T0 - 3600      # everything has been in this state a while
     for e, v in ((TARGET, 27.8), (TANK, 30.0), (DIFF, 8.0), (AWAY, "on"),
                  (BACKUP, "off"), (P1, "off"), (P2, "off"), (L1, "on"),
                  (L2, "on"), (R1, "off"), (R2, "off")):
         ha.set(e, v)
     ha.set(LAG, 60, unit_of_measurement="min")
+    ha.now = T0
     return ha
 
 
@@ -543,6 +574,187 @@ class HbxCrossCheckTests(Base):
         self.pumps(150)
         self.tick(150)
         self.assertEqual(self.ha.writes, [])
+
+
+class StageConfirmTests(Base):
+    """A not-both run moves the stage start only once observed
+    continuously, with valid data, for stage_off_confirm_s; until then the
+    previous (capped) budget stays. HBX only ever moves the start
+    earlier."""
+
+    def raises(self):
+        return self.ha.write_times(35.0)
+
+    def capped_and_confirmed(self):
+        """Boost at 0, stage 2 from 100, capped restore at 2470, debt
+        cleared on the snapshot acquired at 3420."""
+        self.tick(0)
+        self.pumps(100)
+        self.run_to(100, 3480)
+        self.assertEqual(self.ha.write_times(27.8)[0], 2470)
+        self.assertFalse(kv(self.app)["owe"])
+        self.assertEqual(self.raises(), [0])
+
+    def test_short_blip_after_capped_restore_gives_no_new_raise(self):
+        self.capped_and_confirmed()
+        self.pumps(3500, on=False)             # 30 s blip
+        self.run_to(3500, 3520, 10)
+        self.pumps(3530)
+        self.run_to(3530, 3700, 10)
+        self.assertEqual(self.raises(), [0])
+        self.assertEqual(self.app._tb["s2"]["since"], T0 + 100)
+        # a real off (>= 60 s): the stage is over, a fresh budget
+        self.pumps(3800, on=False)
+        self.run_to(3800, 3850, 10)
+        self.assertEqual(self.raises(), [0])   # not confirmed yet
+        self.run_to(3860, 3900, 10)
+        self.assertEqual(self.raises(), [0, 3860])
+
+    def test_gap_breaks_off_confirmation(self):
+        """Off 1000-1090 with P1 unavailable at 1050: the run seen
+        without a gap is 1060-1090 (30 s), so the start stays."""
+        self.tick(0)
+        self.pumps(100)
+        self.pumps(1000, on=False)
+        self.ha.now = T0 + 1050
+        self.ha.set(P1, "unavailable")
+        self.ha.now = T0 + 1060
+        self.ha.set(P1, "off")
+        self.assertEqual(self.app._stage(T0 + 1080), ("on", T0 + 100))
+        self.pumps(1090)
+        self.assertEqual(self.app._tb["s2"]["since"], T0 + 100)
+        # control: the same without the gap confirms
+        self.pumps(2000, on=False)
+        self.pumps(2090)
+        self.assertEqual(self.app._tb["s2"]["since"], T0 + 2090)
+
+    def test_link_down_breaks_off_confirmation(self):
+        self.tick(0)
+        self.pumps(100)
+        self.pumps(1000, on=False)
+        self.ha.now = T0 + 1050
+        self.app._on_plugin("plugin_stopped", {}, {})
+        self.ha.now = T0 + 1060
+        self.app._on_plugin("plugin_started", {}, {})
+        self.assertEqual(self.app._stage(T0 + 1080), ("on", T0 + 100))
+        self.pumps(1090)
+        self.assertEqual(self.app._tb["s2"]["since"], T0 + 100)
+
+    def test_unit_link_flap_breaks_off_confirmation(self):
+        self.tick(0)
+        self.pumps(100)
+        self.pumps(1000, on=False)
+        self.ha.now = T0 + 1040
+        self.ha.set(L2, "off")
+        self.ha.now = T0 + 1045
+        self.ha.set(L2, "on")
+        self.pumps(1090)
+        self.assertEqual(self.app._tb["s2"]["since"], T0 + 100)
+
+    def test_relays_cannot_move_an_established_start_later(self):
+        """Stage 2 from 100; at 3000 one pump stops and the relays show
+        a (re)call at 3000: the start stays 100 through the whole
+        disagreement, then no boost."""
+        self.tick(0)
+        self.pumps(100)
+        self.ha.now = T0 + 3000
+        self.ha.set(P1, "off")
+        self.ha.set(R1, "on")
+        self.ha.set(R2, "on")
+        for t in range(3000, 3121, 10):
+            with self.subTest(t=t):
+                self.assertEqual(self.app._stage(T0 + t), ("on", T0 + 100))
+        self.assertIsNone(self.app._stage(T0 + 3130))
+
+    def test_relay_newer_than_pump_start_keeps_pump_start(self):
+        self.tick(0)
+        self.pumps(100)
+        self.ha.now = T0 + 400
+        self.ha.set(R1, "on")
+        self.ha.set(R2, "on")
+        self.assertEqual(self.app._stage(T0 + 400), ("on", T0 + 100))
+
+    def test_relays_alone_after_confirmed_off_and_unknown_start(self):
+        self.tick(0)                           # pumps off since T0-3600
+        self.ha.now = T0 + 100
+        self.ha.set(R1, "on")
+        self.ha.set(R2, "on")
+        self.assertEqual(self.app._stage(T0 + 100), ("on", T0 + 40))
+        # first sight both on, then one pump off: no start to keep
+        ha = eco_ha()
+        ha.set(P1, "on")
+        ha.set(P2, "on")
+        self.ha, self.app = ha, db_app(ha)
+        self.ha.now = T0 + 100
+        self.ha.set(P1, "off")
+        self.ha.set(R1, "on")
+        self.ha.set(R2, "on")
+        self.assertIsNone(self.app._stage(T0 + 130))
+
+    def test_startup_dates_an_off_run_by_ha_last_changed(self):
+        self.ha.now = T0 + 5000
+        app = self.reload()
+        s2 = app._tb["s2"]
+        self.assertFalse(s2["both"])
+        self.assertEqual(s2["nb_from"], T0 - 3600)
+        self.assertEqual(app._stage(T0 + 5000), ("off", None))
+        self.assertTrue(any("tank boost: stage tracking started" in
+                            str(c.args[0])
+                            for c in app.log.call_args_list))
+
+    def test_startup_off_run_too_recent_keeps_start(self):
+        self.tick(0)
+        self.pumps(100)
+        self.pumps(1000, on=False)
+        self.ha.now = T0 + 1030
+        app = self.reload()
+        self.assertEqual(app._stage(T0 + 1030), ("on", T0 + 100))
+        self.ha.now = T0 + 1061
+        self.assertEqual(app._stage(T0 + 1061), ("off", None))
+
+
+class AcquisitionTimeTests(Base):
+    """The debt clears only on a snapshot acquired after the settle
+    deadline: a poll that started before a late raise landed and was
+    published after the deadline must not clear it."""
+
+    def test_poll_straddling_the_deadline_does_not_clear(self):
+        self.ha.poll, self.ha.latency = 120, 90   # acquired 840, out 930
+        self.app.hbx_poll_s, self.app.hbx_ttl_s = 120.0, 240.0
+        self.ha.delay = None
+        self.tick(0)                           # raise in flight
+        self.ha.delay = 0
+        self.ha.set(AWAY, "off")
+        self.tick(30)                          # restore: deadline 930
+        self.ha.pending.append((T0 + 890, 0, TARGET, 35.0))
+        self.run_to(60, 1020)
+        self.assertEqual(self.ha.acquired(), T0 + 840)
+        at = self.ha.get_state(TARGET, attribute="all")["attributes"]
+        self.assertEqual(at["polled_target"], 27.8)   # as of 840
+        self.assertEqual(self.ha.mm, {"min": "35.0", "max": "35.0"})
+        self.assertTrue(kv(self.app)["owe"])
+        self.tick(1050)                        # 960 snapshot shows 35
+        self.assertTrue(kv(self.app)["owe"])
+        self.assertEqual(self.ha.write_times(27.8)[-1], 1050)
+        cleared = None
+        for t in range(1080, 4000, 30):
+            self.tick(t)
+            if not kv(self.app)["owe"]:
+                cleared = t
+                break
+        self.assertIsNotNone(cleared)
+        self.assertGreaterEqual(self.ha.acquired() - T0, 1050 + 900)
+        self.assertEqual(self.ha.mm, {"min": "27.8", "max": "27.8"})
+
+    def test_optimistic_state_is_not_a_read_back(self):
+        """The state shows the written 35 at once; the snapshot doesn't
+        until the controller has it."""
+        self.ha.delay = None
+        self.tick(0)
+        st = self.ha.get_state(TARGET, attribute="all")
+        self.assertEqual(st["state"], "35.0")
+        self.assertEqual(st["attributes"]["polled_target"], 27.8)
+        self.assertEqual(self.app._tank_read(TARGET, T0)["cur"], 27.8)
 
 
 class RestoreSafetyTests(Base):

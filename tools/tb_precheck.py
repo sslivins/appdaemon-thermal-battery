@@ -79,18 +79,20 @@ def main():
     bk = st("binary_sensor.aeco_1988_backup_running")
     ta = tgt.get("attributes") or {}
     cur = num(tgt.get("state"))
-    print("target", tgt.get("state"), "| min", ta.get("hot_tank_min_temp"),
-          "| max", ta.get("hot_tank_max_temp"), "| last_poll", ta.get("last_poll"))
+    print("target", tgt.get("state"), "| polled", ta.get("polled_target"),
+          "| min", ta.get("hot_tank_min_temp"), "| max", ta.get("hot_tank_max_temp"),
+          "| data_acquired_at", ta.get("data_acquired_at"))
     if cur is None or abs(cur - NORMAL) >= 0.25:
         stop.append("target not %.1f" % NORMAL)
     # the new integration attributes are required: no legacy-mode GO
-    for k in ("hot_tank_min_temp", "hot_tank_max_temp"):
+    for k in ("polled_target", "hot_tank_min_temp", "hot_tank_max_temp"):
         v = num(ta.get(k))
         if v is None or abs(v - NORMAL) >= 0.25:
             stop.append("%s not %.1f (needs hass_hbxcontrols >= 2.7.0)" % (k, NORMAL))
-    lp = iso_ts(ta.get("last_poll"))
-    if lp is None or not -60 <= t - lp <= 120:
-        stop.append("HBX poll not current (last_poll %s)" % ta.get("last_poll"))
+    acq = iso_ts(ta.get("data_acquired_at"))
+    if acq is None or not -60 <= t - acq <= 120:
+        stop.append("HBX snapshot not current (data_acquired_at %s)"
+                    % ta.get("data_acquired_at"))
     # stage timing: Arctic water pumps + unit links (hass-macon), HBX relays
     for e in PUMPS + LINKS + RELAYS:
         s = st(e)

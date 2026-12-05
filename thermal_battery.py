@@ -60,6 +60,9 @@ SP_TOL = 0.3  # setpoint comparison tolerance (C)
 TANK_TOL = 0.25  # tank target read-back tolerance (C)
 TANK_RETRY_S = 300  # re-send an unconfirmed tank target write after this
 LAG_UNITS = ("min",)  # backup lag units we understand (HBX reports min)
+# hass_hbxcontrols >= 2.7.0: the tank target's polled snapshot
+SNAPSHOT_ATTRS = ("polled_target", "hot_tank_min_temp", "hot_tank_max_temp",
+                  "data_acquired_at")
 # Bump when the slab model's units/inputs change: older fits refit at start.
 SLAB_FIT_VERSION = 2
 
@@ -97,6 +100,7 @@ class ThermalBattery(hass.Hass):
     _reconcile_pending = False  # unowned-boost check not done yet
     _ha_down = False        # AppDaemon's HA link is down (plugin_stopped)
     _mm_since = None        # HBX relays on while the pumps aren't, since
+    _mm_keep = None         # the start in force when that began
 
     # ================================================================ setup ==
     def initialize(self):
@@ -191,9 +195,9 @@ class ThermalBattery(hass.Hass):
         # for max(2 x scan, 120 s) before the controller's own value, and a
         # raise still in flight can land after a restore.
         self.restore_settle_s = float(tb.get("restore_settle_min", 15)) * 60
-        # HBX cloud poll interval. The target entity carries the time of the
-        # integration's last successful poll (last_poll); an HBX reading
-        # only counts as current when that is <= 2 polls old.
+        # HBX cloud poll interval. The target entity carries when its polled
+        # snapshot was acquired (data_acquired_at); an HBX reading only
+        # counts as current when that is <= 2 polls old.
         self.hbx_poll_s = float(tb.get("hbx_poll_s", 60))
         # how long the integration shows a written value before the
         # controller's own (optimistic override)
@@ -2052,39 +2056,42 @@ class ThermalBattery(hass.Hass):
     #              "legacy": target only (pre-kv debt, or an unowned value
     #              found on an integration without min/max). Missing = pair.
     #   s2         2nd-stage tracking {both, since, nb_from, nb_last}
-    # The HBX integration shows a written value optimistically for
-    # max(2 x scan interval, 120 s), then the controller's own value, so a
-    # restore only counts once a poll taken restore_settle_min after the
-    # last write of either kind reads normal (the poll's own time, from
-    # last_poll - not when we look at it). The service writes the hot-tank
-    # MIN and MAX separately and the entity shows the controller's computed
-    # target, so the integration also exposes both settings (attributes
-    # hot_tank_min_temp / hot_tank_max_temp) and the time of its last
-    # successful poll (last_poll); a pair restore needs all three at
-    # normal on such a poll, and no boost runs without them.
+    # The HBX integration's state shows a written value optimistically for
+    # max(2 x scan interval, 120 s). Its attributes (hass_hbxcontrols >=
+    # 2.7.0) never do: polled_target, hot_tank_min_temp and
+    # hot_tank_max_temp are the values of one poll, and data_acquired_at
+    # is when that poll's device request started - never later than the
+    # moment the cloud read them. The service writes MIN and MAX
+    # separately and the state is the controller's computed target, so a
+    # pair restore needs all three at normal in a snapshot acquired
+    # restore_settle_min after the last write of either kind (when it was
+    # acquired - not when it was published or when we look at it), and no
+    # boost runs without them.
     def _time(self):
         return time.time()
 
     def _hbx_fresh(self, attrs, now):
-        """-> epoch of the HBX poll behind these attributes if it is
-        current (<= 2 polls old), else None."""
-        ts = _parse_iso((attrs or {}).get("last_poll"))
+        """-> acquisition epoch of the HBX snapshot in these attributes if
+        it is current (<= 2 polls old), else None."""
+        ts = _parse_iso((attrs or {}).get("data_acquired_at"))
         if ts is None or not -60 <= now - ts <= 2 * self.hbx_poll_s:
             return None
         return ts
 
     def _tank_read(self, entity, now):
-        """-> {cur, lo, hi, fresh, mm}: computed target, hot-tank min/max
-        settings, current-poll epoch (None = stale/unknown), whether the
-        integration exposes min/max at all."""
+        """-> {cur, lo, hi, fresh, mm}: polled target and hot-tank min/max
+        settings (one snapshot), its acquisition epoch if current (None =
+        stale/unknown), and whether the integration has the snapshot at
+        all (mm). Without it (older integration) cur is the state."""
         st = self.get_state(entity, attribute="all") or {}
         at = st.get("attributes") or {}
-        return {"cur": _num(st.get("state")),
+        mm = all(k in at for k in SNAPSHOT_ATTRS)
+        return {"cur": _num(at.get("polled_target") if mm
+                            else st.get("state")),
                 "lo": _num(at.get("hot_tank_min_temp")),
                 "hi": _num(at.get("hot_tank_max_temp")),
-                "fresh": self._hbx_fresh(at, now),
-                "mm": ("hot_tank_min_temp" in at
-                       and "hot_tank_max_temp" in at)}
+                "fresh": self._hbx_fresh(at, now) if mm else None,
+                "mm": mm}
 
     def _tank_at(self, r, value, pair=True):
         """True when target, min and max all read `value` on a current
@@ -2289,26 +2296,45 @@ class ThermalBattery(hass.Hass):
 
     # ------------------------------------------------- 2nd-stage timing --
     # The ECO-0600's backup lag runs from its call of the second HP stage.
-    # The HBX cloud feed can't time that (its last_poll is a cloud
-    # heartbeat, not proof the stage data is current), so the stage is
-    # timed from the Arctic units' own water pumps via hass-macon (local
-    # push, ~1 Hz): the pump of a called unit starts within ~30 s of the
-    # relay. "Both pumps on" = 2nd stage on.
+    # The HBX cloud feed can't time that (its polls are cloud data, not
+    # proof the stage data is current), so the stage is timed from the
+    # Arctic units' own water pumps via hass-macon (local push, ~1 Hz):
+    # the pump of a called unit starts within ~30 s of the relay. "Both
+    # pumps on" = 2nd stage on.
     #
     # Only observations count: a state_changed event (its old and new
-    # value, at the time HA recorded the change), or a read at startup /
-    # when AppDaemon's HA link comes back. A not-both reading is a lower
-    # bound on when the current both-on spell can have started, so the
-    # start used is the last not-both observation before it - gaps (link
-    # down, entities unavailable) only make that earlier. A not-both spell
-    # shorter than stage_off_confirm_s keeps the previous start (the ECO
-    # may not have dropped the stage); unknown previous start = no boost.
+    # value, at the time HA recorded the change), or a read at startup.
+    # s2 = {both, since, nb_from, nb_last}: since is the start of the
+    # current/last both-on spell (a lower bound), nb_from..nb_last the
+    # not-both run being watched. A not-both run moves the start only
+    # once it has been observed continuously, with valid data, for
+    # stage_off_confirm_s: an unknown reading (HA link down, a unit link
+    # off, a pump neither on nor off) ends the run, and a run that ended
+    # unconfirmed keeps the previous start. Until a run is confirmed the
+    # previous start (and its capped budget) stays in force. Unknown
+    # previous start = no boost.
     def _stage_listen(self):
         for e in self.stage_pumps + self.stage_links:
             self.listen_state(self._on_stage_change, e)
         self.listen_event(self._on_plugin, "plugin_stopped")
         self.listen_event(self._on_plugin, "plugin_started")
-        self._stage_observe(self._time(), self._stage_comp())
+        now = self._time()
+        # the app wasn't watching until now: whatever run was open ends
+        self._stage_observe(now, None)
+        comp = self._stage_comp()
+        run_from = None
+        if comp is False:
+            # HA kept watching while the app was down: the pumps and links
+            # have been in their current states since their last change
+            # (the latest change of any of them; unknown -> now)
+            tss = [_parse_iso(self.get_state(e, attribute="last_changed"))
+                   for e in self.stage_pumps + self.stage_links]
+            run_from = (now if any(ts is None for ts in tss)
+                        else min(now, max(tss)))
+        self._stage_observe(now, comp, run_from)
+        s2 = self._tb.get("s2") or {}
+        self.log("tank boost: stage tracking started (stage2=%s, since=%s)"
+                 % (s2.get("both"), s2.get("since")))
 
     def _stage_comp(self, override=None):
         """-> True (all pumps on), False (not all on), None (can't tell:
@@ -2350,39 +2376,53 @@ class ThermalBattery(hass.Hass):
     def _on_plugin(self, event, data, kwargs):
         """AppDaemon 4.5 stops this app when its HA link fails and starts
         it again (initialize, fresh state) when it's back; this covers the
-        moments in between. plugin_started fires before AppDaemon reloads
-        HA's states, so it reads nothing: _stage applies the current
-        reading (unsaved) and the next event persists it."""
+        moments in between: the link going down ends any not-both run
+        being watched."""
         self._ha_down = event == "plugin_stopped"
         if self._ha_down:
             self.log("HA link down: stage tracking paused", level="WARNING")
+            try:
+                self._stage_observe(self._time(), None)
+            except Exception as exc:  # noqa: BLE001
+                self.log("stage tracking failed: %s" % exc, level="ERROR")
 
-    def _s2_next(self, s2, t, comp):
+    def _off_confirmed(self, s2):
+        f, last = s2.get("nb_from"), s2.get("nb_last")
+        return (f is not None and last is not None
+                and float(last) - float(f) >= self.stage_off_confirm_s)
+
+    def _s2_next(self, s2, t, comp, run_from=None):
+        """Advance the stage record by one observation (comp None =
+        unknown) at time t."""
         s2 = dict(s2 or {})
         both = s2.get("both")
-        if comp:
+
+        def close():
+            # end the open not-both run; only a confirmed one moves the
+            # start (to its last observation - a lower bound)
+            if self._off_confirmed(s2):
+                s2["since"] = float(s2["nb_last"])
+            s2["nb_from"] = s2["nb_last"] = None
+
+        if comp is None:
             if both is False:
-                last = s2.get("nb_last")
-                if (last is not None and last - float(s2.get("nb_from")
-                                                      or last)
-                        >= self.stage_off_confirm_s):
-                    s2["since"] = last
-                # else: a blip - keep the previous start (None = unknown)
-            elif both is None:
-                s2["since"] = None      # never seen it start
+                close()
+        elif comp:
+            if both is False:
+                close()
             s2["both"] = True
         else:
-            if both is not False:
-                s2["nb_from"] = t
-            s2["nb_last"] = max(t, float(s2.get("nb_last") or 0))
+            if both is not False or s2.get("nb_from") is None:
+                start = t if run_from is None else min(float(run_from), t)
+                s2["nb_from"], s2["nb_last"] = start, t
+            else:
+                s2["nb_last"] = max(t, float(s2.get("nb_last") or t))
             s2["both"] = False
         return s2
 
-    def _stage_observe(self, t, comp):
-        if comp is None:
-            return
+    def _stage_observe(self, t, comp, run_from=None):
         st = self._tb
-        s2 = self._s2_next(st.get("s2"), t, comp)
+        s2 = self._s2_next(st.get("s2"), t, comp, run_from)
         if s2 != (st.get("s2") or {}):
             st["s2"] = s2
             self._tb_save_soft()
@@ -2405,10 +2445,15 @@ class ThermalBattery(hass.Hass):
         # the relay may have closed up to a poll before the cloud saw it
         return True, max(lcs) - self.hbx_poll_s
 
+    _KEEP_NONE = object()   # mismatch began with no established start
+
     def _stage(self, now):
-        """-> ("on", start) / ("off", None) / None (no boost)."""
+        """-> ("on", start) / ("off", None) / None (no boost). The HBX
+        relays can only move the start earlier, never extend a budget
+        the pumps established."""
         comp = self._stage_comp()
         if comp is None:
+            self._mm_since = None
             return None
         # the state_changed callback may not have run yet for what the
         # cache already shows: apply it (unsaved) the same way
@@ -2418,21 +2463,34 @@ class ThermalBattery(hass.Hass):
         except ValueError as exc:
             self.log("stage cross-check: %s" % exc, level="DEBUG")
             return None
+        since = s2.get("since")
+        since = None if since is None else float(since)
+        off = comp is False and self._off_confirmed(s2)
         if hbx_on and not comp:
             if self._mm_since is None:
                 self._mm_since = now
+                # the budget in force when the disagreement began holds
+                # for all of it: only a confirmed pumps-off lets the
+                # relays' own time stand alone
+                self._mm_keep = (None if off else
+                                 (self._KEEP_NONE if since is None
+                                  else since))
             if now - self._mm_since > self.stage_mismatch_s:
                 return None     # the cloud says stage 2, the pumps don't
-            return ("on", hbx_start)
+            keep = self._mm_keep
+            if keep is self._KEEP_NONE:
+                return None
+            start = min(hbx_start, now)
+            return ("on", start if keep is None else min(start, keep))
         self._mm_since = None
-        if not comp:
+        if off:
             return ("off", None)
-        since = s2.get("since")
+        # both on, or a not-both run not yet confirmed: the start in force
         if since is None:
             return None         # no trustworthy start
         if hbx_on:
             since = min(since, hbx_start)
-        return ("on", float(since))
+        return ("on", since)
 
     def _lag_left(self, now, stage):
         """-> seconds until the ECO-0600 backup lag can expire, or None if

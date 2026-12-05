@@ -59,11 +59,14 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
   `tank_protect`.
   - *HBX integration dependency.* The HBX service writes the hot-tank MIN
     and then the MAX setting (two calls), and the target entity shows the
-    controller's computed target, which could hide a split pair. The app
-    needs `hass_hbxcontrols` >= 2.7.0, which puts `hot_tank_min_temp`,
-    `hot_tank_max_temp` and `last_poll` on the target entity. A value
-    counts as read back only when the target, MIN and MAX all show it on a
-    current poll (`last_poll` no older than 2 x `hbx_poll_s`). Boost needs
+    controller's computed target, which could hide a split pair, and the
+    state shows a written value optimistically. The app needs
+    `hass_hbxcontrols` >= 2.7.0, which puts one poll's unmodified values
+    on the target entity: `polled_target`, `hot_tank_min_temp`,
+    `hot_tank_max_temp`, and `data_acquired_at` - when that poll's device
+    request started, so never later than the cloud read them. A value
+    counts as read back only when all three show it in a current snapshot
+    (`data_acquired_at` no older than 2 x `hbx_poll_s`). Boost needs
     all three readable and finite, and the backup entity explicitly `off`
     (unavailable is not off).
   - *Stage timing.* The ECO-600 fires the electric backup when its backup
@@ -71,8 +74,8 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
     with the 2nd HP stage on and the tank short of target. The lag runs
     from the ECO's call of the second HP (5 of 5 backup starts Nov 28 -
     Dec 4 came 30.0 min after the second HBX relay). The HBX cloud feed
-    can't time that: `last_poll` is a cloud heartbeat, not proof the stage
-    data is current. So the stage is timed from the Arctic units' own
+    can't time that: its polls are cloud data, not proof the stage data is
+    current. So the stage is timed from the Arctic units' own
     water pumps (`stage_pumps`, hass-macon, local push ~1 Hz): a called
     unit's pump starts within ~30 s of its relay (122 of 124 calls over 10 days), the
     compressor can take 2 min and cycles mid-call, so it isn't used. Both
@@ -85,16 +88,23 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
       states are reloaded. In between (`plugin_stopped`), or while a unit
       link (`stage_links`) is off or a pump isn't on/off, the stage is
       unknown.
-    - The start of a both-on spell is the last not-both observation before
-      it, a lower bound: gaps only make it earlier. A not-both spell
-      shorter than `stage_off_confirm_s` (60) keeps the previous start.
-      If the app never saw the stage start (first sight is both on, no
-      earlier record), there's no boost until it has. The tracking is
-      persisted (kv `tank_boost.s2`).
-    - The HBX relays (`stage_relays`) cross-check it: both on -> start =
-      min(pump start, second relay's `last_changed` - one poll). Relays
-      both on while the pumps aren't for over `stage_mismatch_s` (120), or
-      relays unreadable -> no boost.
+    - The start of a both-on spell is the last observation of the
+      not-both run before it, a lower bound. A not-both run counts only
+      once it has been observed continuously, with valid data, for
+      `stage_off_confirm_s` (60): an unknown reading (HA link down, a unit
+      link off, a pump neither on nor off, the app restarting) ends the
+      run, and an unconfirmed run keeps the previous start - and its
+      capped budget - so a short pump blip can't grant a fresh one. At
+      startup the run's start is the latest HA `last_changed` of the pumps
+      and links (HA kept watching). If the app never saw the stage start
+      (first sight is both on, no earlier record), there's no boost until
+      it has. The tracking is persisted (kv `tank_boost.s2`).
+    - The HBX relays (`stage_relays`) cross-check it and can only move
+      the start earlier: both on -> start = min(pump start, second relay's
+      `last_changed` - one poll). Relays on while the pumps aren't keep
+      the start in force when the disagreement began (relays alone count
+      only after a confirmed pumps-off); over `stage_mismatch_s` (120) of
+      it, or relays unreadable -> no boost.
     - Budget: stage on, `start - delay + lag - now`; off, `lag - delay`.
       Boost ends while more than `restore_margin_min` (15) + one tick is
       left, and doesn't start inside that. No boost (and a running one is
@@ -119,7 +129,8 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
     written value at once and for max(2 x scan interval, 120 s), then the
     controller's own value, so the debt clears only when a poll *taken*
     `restore_settle_min` (15) after the last write of either kind (its
-    `last_poll`, not when the app looks) shows target, MIN and MAX at
+    `data_acquired_at`, not when it was published or when the app looks)
+    shows target, MIN and MAX at
     normal; a non-normal read re-sends every 5 min. A debt from a raise
     of ours (`verify: pair`) can only be cleared that way: if the
     integration is rolled back to one without MIN/MAX, the app keeps

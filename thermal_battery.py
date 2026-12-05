@@ -62,7 +62,8 @@ TANK_RETRY_S = 300  # re-send an unconfirmed tank target write after this
 LAG_UNITS = ("min",)  # backup lag units we understand (HBX reports min)
 # hass_hbxcontrols >= 2.7.0: the tank target's polled snapshot
 SNAPSHOT_ATTRS = ("polled_target", "hot_tank_min_temp", "hot_tank_max_temp",
-                  "data_acquired_at", "target_written_at", "target_write_seq")
+                  "data_acquired_at", "last_target_write", "target_write_seq")
+WRITE_KINDS = ("target", "min", "max")
 # Bump when the slab model's units/inputs change: older fits refit at start.
 SLAB_FIT_VERSION = 2
 
@@ -83,6 +84,36 @@ def _fmt_c(v):
 
 def _hhmm(s):
     return dt.datetime.strptime(str(s).strip(), "%H:%M").time()
+
+
+def _writes(v):
+    """last_target_write -> {kind: {seq, at, value, ok}} for well-formed
+    records only (a malformed one is treated as absent)."""
+    out = {}
+    if not isinstance(v, dict):
+        return out
+    for k in WRITE_KINDS:
+        w = v.get(k)
+        if not isinstance(w, dict):
+            continue
+        seq = _seq(w.get("seq"))
+        ok = w.get("ok")
+        if seq is None or ok not in (True, False, None):
+            continue
+        out[k] = {"seq": seq, "at": _parse_iso(w.get("written_at")),
+                  "value": _num(w.get("value")), "ok": ok}
+    return out
+
+
+def _relay_run(v):
+    """Persisted relay not-both run [first_acq, last_acq, samples] or
+    None (anything else, e.g. an older format, = no run)."""
+    if not isinstance(v, (list, tuple)) or len(v) != 3:
+        return None
+    a, b, n = _num(v[0]), _num(v[1]), _seq(v[2])
+    if a is None or b is None or n is None or b < a:
+        return None
+    return [a, b, n]
 
 
 def _seq(v):
@@ -2079,11 +2110,15 @@ class ThermalBattery(hass.Hass):
     # restore_settle_min after the last write (when it was acquired - not
     # when it was published or when we look at it), and no boost runs
     # without them. Both times are the integration's (HA's clock):
-    # target_written_at is stamped when a target/MIN/MAX write is
-    # dispatched, with a counter (target_write_seq, restarts with HA). The
-    # app notes the counter before each write it sends and only trusts a
-    # stamp once the counter has moved past it, so the confirmation never
-    # compares the AppDaemon clock with HA's.
+    # last_target_write holds the last write of each kind (target = the
+    # MIN+MAX pair, min, max): its sequence number, when it was dispatched
+    # (written_at), its value and outcome (ok: True accepted, False
+    # rejected, None in flight); target_write_seq counts writes (restarts
+    # with HA). The app notes the counter before each write it sends; a
+    # restore is acknowledged only when all three kinds carry an accepted
+    # write of the normal value numbered past it, so the confirmation
+    # never compares the AppDaemon clock with HA's and never rests on an
+    # older write's stamp.
     def _time(self):
         return time.time()
 
@@ -2108,17 +2143,44 @@ class ThermalBattery(hass.Hass):
                 "lo": _num(at.get("hot_tank_min_temp")),
                 "hi": _num(at.get("hot_tank_max_temp")),
                 "fresh": self._hbx_fresh(at, now) if mm else None,
-                "wat": _parse_iso(at.get("target_written_at")) if mm
-                else None,
+                "writes": _writes(at.get("last_target_write")) if mm
+                else {},
                 "wseq": _seq(at.get("target_write_seq")) if mm else None,
                 "mm": mm}
 
-    def _stamp_ours(self, r):
-        """The integration's write stamp covers our last write: its counter
-        has moved past the value we read just before sending."""
+    def _our_writes(self, r):
+        """The integration's write records numbered past the counter noted
+        just before our last write (None: no counter noted)."""
         mine = _seq(self._tb.get("wseq"))
-        return (r.get("wat") is not None and r.get("wseq") is not None
-                and mine is not None and r["wseq"] > mine)
+        if mine is None:
+            return None
+        return {k: w for k, w in (r.get("writes") or {}).items()
+                if w["seq"] > mine}
+
+    def _last_write_at(self, r):
+        """Dispatch time (HA clock) of the latest write since ours, or
+        None if there's none we can tie to ours."""
+        ours = self._our_writes(r)
+        ts = [w["at"] for w in (ours or {}).values() if w["at"] is not None]
+        return max(ts) if ts else None
+
+    def _restore_ack(self, r, normal):
+        """-> dispatch time (HA clock) of the latest of our restore writes
+        if every kind (target, MIN, MAX) carries an accepted write of
+        `normal` numbered past the noted counter; else None (failed, in
+        flight, unknown, someone else's value, or an older write)."""
+        ours = self._our_writes(r)
+        if ours is None:
+            return None
+        ts = []
+        for k in WRITE_KINDS:
+            w = ours.get(k)
+            if (w is None or w["ok"] is not True or w["at"] is None
+                    or w["value"] is None
+                    or abs(w["value"] - normal) >= TANK_TOL):
+                return None
+            ts.append(w["at"])
+        return max(ts)
 
     def _tank_at(self, r, value, pair=True):
         """True when target, min and max all read `value` on a current
@@ -2268,22 +2330,24 @@ class ThermalBattery(hass.Hass):
         except Exception as exc:  # noqa: BLE001
             self.log("tank target read failed: %s" % exc, level="WARNING")
             r = {"cur": None, "lo": None, "hi": None, "fresh": None,
-                 "wat": None, "wseq": None, "mm": True}
+                 "writes": {}, "wseq": None, "mm": True}
         cur = r["cur"]
         pair = st.get("verify", "pair") != "legacy"
         ok = self._tank_at(r, normal, pair)
         sent = st.get("restore_ts")
         raised = (st.get("raise") or [None, 0])[1]
         settled = False
-        stamp = r["mm"] and self._stamp_ours(r)
+        ack = self._restore_ack(r, normal) if r["mm"] else None
         if ok and sent is not None:
             if r["mm"]:
-                # one clock (HA's): the snapshot must have been acquired
-                # restore_settle after the integration dispatched the last
-                # write - ours or later. No stamp we can tie to our write
-                # (missing, unparsable, counter not past ours, HA restarted)
-                # = not confirmed.
-                settled = bool(stamp and r["fresh"] >= r["wat"]
+                # one clock (HA's): target, MIN and MAX each carry an
+                # accepted write of normal numbered past ours, and the
+                # snapshot was acquired restore_settle after the latest of
+                # them. Failed, in-flight, missing or older writes (HA
+                # restarted, counter not past ours) = not confirmed.
+                last = self._last_write_at(r)
+                settled = bool(ack is not None and last is not None
+                               and r["fresh"] >= max(ack, last)
                                + self.restore_settle_s)
             else:
                 # legacy debt, old integration
@@ -2297,10 +2361,11 @@ class ThermalBattery(hass.Hass):
             except Exception as exc:  # noqa: BLE001
                 self.log("recovery notice failed: %s" % exc, level="ERROR")
             return
-        if sent is None or ((not ok or (r["mm"] and not stamp))
+        if sent is None or ((not ok or (r["mm"] and ack is None))
                             and now - sent >= TANK_RETRY_S):
-            # not normal, or normal but our write was never stamped (e.g.
-            # HA restarted): send again, which gives a stamp to settle on
+            # not normal, or our restore isn't acknowledged on every field
+            # (rejected, still in flight, never recorded - e.g. HA
+            # restarted): send again
             st["restore_ts"] = now
             self._tb_save_soft()
             try:
@@ -2480,24 +2545,41 @@ class ThermalBattery(hass.Hass):
         lcs = [_parse_iso(s.get("last_changed")) for s in sts]
         if any(ts is None or ts > now + 60 for ts in lcs):
             raise ValueError("HBX stage relay times %s" % lcs)
-        # the relay may have closed up to a poll before the cloud saw it
-        return True, max(lcs) - self.hbx_poll_s
+        # HA's last_changed is when the snapshot showing the relays on was
+        # published: acquired up to a poll's latency earlier, and the relay
+        # closed after the previous poll was acquired, another poll back.
+        # Two polls back is an earlier bound while publish latency < poll.
+        return True, max(lcs) - 2 * self.hbx_poll_s
 
     def _hbx_relays(self, now):
-        """-> (relays_both_on, earliest start) from the HBX relays, or None
-        when they can't be trusted right now (unreadable, odd times, or
-        the integration's snapshot isn't current)."""
+        """-> (relays_both_on, earliest start, acquisition time of the HBX
+        snapshot they come from (HA clock)), or None when they can't be
+        trusted right now (unreadable, odd times, or the integration's
+        snapshot isn't current)."""
         if not self.stage_relays:
-            return False, None
+            return False, None, None
         try:
-            at = (self.get_state(self.boost_entity, attribute="all")
-                  or {}).get("attributes") or {}
-            if self._hbx_fresh(at, now) is None:
-                return None
-            return self._hbx_stage(now)
+            # the relays and data_acquired_at are read separately: only a
+            # pair read with no new snapshot published in between is one
+            # sample (a poll landing mid-read gets one retry)
+            acq = self._hbx_acq(now)
+            for _ in range(2):
+                if acq is None:
+                    return None
+                on, start = self._hbx_stage(now)
+                after = self._hbx_acq(now)
+                if after == acq:
+                    return on, start, acq
+                acq = after
+            return None
         except Exception as exc:  # noqa: BLE001
             self.log("stage cross-check: %s" % exc, level="DEBUG")
             return None
+
+    def _hbx_acq(self, now):
+        at = (self.get_state(self.boost_entity, attribute="all")
+              or {}).get("attributes") or {}
+        return self._hbx_fresh(at, now)
 
     def _stage_save(self, **kw):
         """Persist the cap/relay fields only (pump fields move on
@@ -2534,19 +2616,33 @@ class ThermalBattery(hass.Hass):
             self._mm_since = None
             self._stage_save(r_nb=None, r_ok=False)
             return None
-        relays_on, hbx_start = rel
-        r_nb = s2.get("r_nb")
+        relays_on, hbx_start, acq = rel
+        r_nb = _relay_run(s2.get("r_nb"))
         if relays_on:
             r_ok = bool(s2.get("r_ok")) or r_nb is not None
             r_nb = None
-        else:
+        elif self.stage_relays:
             r_ok = False
-            r_nb = now if r_nb is None else float(r_nb)
+            # the not-both run is counted in distinct HBX samples (their
+            # acquisition times, HA's clock), not in ticks: a snapshot held
+            # unchanged is one observation however long it's looked at. A
+            # sample more than 2 polls after the previous one (missed
+            # polls), or earlier, starts the run over.
+            if (r_nb is None or acq < r_nb[1]
+                    or acq - r_nb[1] > 2 * self.hbx_poll_s):
+                r_nb = [acq, acq, 1]
+            elif acq > r_nb[1]:
+                r_nb = [r_nb[0], acq, r_nb[2] + 1]
+        else:
+            r_ok, r_nb = False, None
         if not self.stage_relays:
             relay_off_conf = True
         else:
-            relay_off_conf = (r_nb is not None
-                              and now - r_nb >= self.stage_off_confirm_s)
+            # >= 2 distinct samples, current and valid, relays not both
+            # on, acquired >= stage_off_confirm_s apart
+            relay_off_conf = (r_nb is not None and r_nb[2] >= 2
+                              and r_nb[1] - r_nb[0]
+                              >= self.stage_off_confirm_s)
         # the state_changed callback may not have run yet for what the
         # cache already shows: apply it (unsaved) the same way
         p2 = self._s2_next(self._tb.get("s2"), now, comp)
@@ -2569,9 +2665,6 @@ class ThermalBattery(hass.Hass):
                 self._mm_since = now
         else:
             self._mm_since = None
-        if pump_off and not relays_on and cap is None:
-            self._stage_save(r_nb=r_nb, r_ok=r_ok)
-            return ("off", None)
         if (not pump_off and since is None and cap is None) or not bounds:
             # no trustworthy start
             self._stage_save(r_nb=r_nb, r_ok=r_ok)
@@ -2645,8 +2738,8 @@ class ThermalBattery(hass.Hass):
                 top, top - tank, tank)
         last = st.get("raise")
         # past the optimistic display of the last write, on HA's clock
-        if (not last or not self._stamp_ours(r)
-                or r["fresh"] < r["wat"] + self.hbx_ttl_s):
+        wat = self._last_write_at(r)
+        if not last or wat is None or r["fresh"] < wat + self.hbx_ttl_s:
             return None
         if (r["lo"] is not None and r["hi"] is not None
                 and abs(r["lo"] - r["hi"]) > TANK_TOL):
@@ -2663,7 +2756,18 @@ class ThermalBattery(hass.Hass):
             self.log("tank boost failed: %s" % exc, level="ERROR")
 
     def _tank_boost(self, now):
-        """Restore first and on its own; then (re)evaluate the boost."""
+        """Restore first and on its own; then (re)evaluate the boost; then
+        keep watching the stage-2 sources (every tick, whatever path the
+        boost took, so the relay-off watch sees every HBX poll)."""
+        try:
+            self._tank_boost_step(now)
+        finally:
+            try:
+                self._stage(now)
+            except Exception as exc:  # noqa: BLE001
+                self.log("stage watch: %s" % exc, level="DEBUG")
+
+    def _tank_boost_step(self, now):
         st = self._tb
         if st.get("restoring"):
             self._restore_step(now)

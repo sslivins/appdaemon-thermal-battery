@@ -19,7 +19,7 @@ with patch.dict(sys.modules, {
     "appdaemon.plugins.hass.hassapi": types.SimpleNamespace(Hass=object),
     "requests": types.ModuleType("requests"),
 }):
-    from thermal_battery import ThermalBattery
+    from thermal_battery import WRITE_KINDS, ThermalBattery
 
 TARGET = "number.aeco_1988_hot_tank_target_temperature"
 TANK = "sensor.aeco_1988_tank_temperature"
@@ -87,11 +87,32 @@ class FakeHA:
         self.stall = None
         self.latency = 0.0
         self.skew = 0.0      # HA clock - AppDaemon clock (s)
-        self.wseq = 0        # integration write counter / stamp (fake clock)
-        self.wat = None
-        self.stamp = True    # False: the integration never stamps a write
+        self.wseq = 0        # integration write counter
+        self.wlog = []       # (visible_at, kind, record) - last_target_write
+        self.wpub = 0.0      # write records become visible this much later
+        self.stamp = True    # False: the integration records no writes
+        self.cloud_reject = False   # the cloud rejects the (MIN) request
+        self.inflight = False       # outcomes never come back (ok None)
         self.mm_log = []     # (t, seq, part, value): the controller's history
         self._seq = 0
+        self.rlc = {}        # forced relay last_changed
+        self.rhist = {}      # HBX relay -> [(t, value)]: the controller's
+        #                      history; HA shows it as of the snapshot
+
+    def relay_view(self, entity):
+        """(value, last_changed) of an HBX relay as HA shows it: from the
+        same poll as data_acquired_at; HA saw a change when the first
+        poll acquired after it was published."""
+        a = self.acquired()
+        val, lc = None, None
+        for t, v in self.rhist.get(entity, []):
+            if t > a and val is not None:
+                break
+            if v != val:
+                g = (t if t <= T0 - 3600 else
+                     T0 + -(-(t - T0) // self.poll) * self.poll)
+                val, lc = v, (t if t <= T0 - 3600 else g + self.latency)
+        return val, lc
 
     def _changed(self, entity, old, new):
         if old == new:
@@ -116,6 +137,8 @@ class FakeHA:
         self.real[entity] = str(value)
         self.override.pop(entity, None)
         self.attrs[entity] = attrs
+        if entity in (R1, R2):
+            self.rhist.setdefault(entity, []).append((self.now, str(value)))
         if entity == TARGET:
             self.mm = {"min": str(value), "max": str(value)}
             self._log("min", value)
@@ -188,8 +211,12 @@ class FakeHA:
         if v is None:
             return None
         k = self.skew
+        lc = self.lc.get(entity, T0 - 86400)
+        if entity in self.rhist:
+            v, lc = self.relay_view(entity)
+            lc = self.rlc.get(entity, lc)
         s = {"state": v, "last_reported": iso(self.now + k),
-             "last_changed": iso(self.lc.get(entity, T0 - 86400) + k),
+             "last_changed": iso(lc + k),
              "attributes": dict(self.attrs.get(entity, {}))}
         if entity == TARGET and not self.no_mm:
             a = self.acquired()
@@ -201,14 +228,33 @@ class FakeHA:
                 hot_tank_min_temp=None if lo is None else float(lo),
                 hot_tank_max_temp=None if hi is None else float(hi),
                 data_acquired_at=iso(a + k),
-                target_written_at=None if self.wat is None
-                else iso(self.wat + k),
-                target_write_seq=self.wseq)
+                **self._write_attrs())
         if attribute == "all":
             return s
         if attribute:
             return s.get(attribute)
         return v
+
+    def _write_attrs(self):
+        """last_target_write / target_write_seq as published now."""
+        last, seq = {}, 0
+        for vis, kind, rec in self.wlog:
+            if vis <= self.now:
+                last[kind] = dict(rec, written_at=iso(rec["written_at"]
+                                                      + self.skew))
+                seq = max(seq, rec["seq"])
+        return {"last_target_write": last, "target_write_seq": seq}
+
+    def _wrec(self, kind, value, ok):
+        self.wseq += 1
+        self.wlog.append((self.now + self.wpub, kind,
+                          {"seq": self.wseq, "written_at": self.now,
+                           "kind": kind, "value": float(value),
+                           "ok": None if self.inflight else ok}))
+
+    def ha_restart(self):
+        """HA restarted: the integration's write records start over."""
+        self.wlog, self.wseq = [], 0
 
     def call_service(self, svc, **kw):
         if svc == "number/set_value" and self.reject:
@@ -217,9 +263,20 @@ class FakeHA:
         if svc == "number/set_value":
             e, v = kw["entity_id"], kw["value"]
             if e == TARGET and self.stamp:
-                # the integration stamps before the cloud request
-                self.wseq += 1
-                self.wat = self.now
+                # the integration records each write before the request
+                # and its outcome after: target (the pair), min, max
+                if self.cloud_reject:
+                    self._wrec("target", v, False)
+                    self._wrec("min", v, False)
+                elif self.partial:
+                    self._wrec("target", v, False)
+                    self._wrec("min", v, True)
+                else:
+                    self._wrec("target", v, not self.raise_after)
+                    self._wrec("min", v, True)
+                    self._wrec("max", v, not self.raise_after)
+            if e == TARGET and self.cloud_reject:
+                raise RuntimeError("cloud rejected")
             parts = ["min"] if (self.partial and e == TARGET) else [
                 "min", "max"]
             if self.delay is not None:
@@ -274,6 +331,17 @@ STAGE_CFG = {"stage_pumps": [P1, P2], "stage_links": [L1, L2],
              "stage_relays": [R1, R2]}
 
 
+def warm(ha, app):
+    """The app has watched two HBX polls before now: the relays' not-both
+    run is confirmed, as it would be a couple of polls after a real
+    start."""
+    t = ha.now
+    for d in (-2 * ha.poll, -ha.poll):
+        ha.now = t + d
+        app._stage(ha.now)
+    ha.now = t
+
+
 def db_app(ha=None, db=None):
     """Bare app with the tank boost configured, production timings."""
     app = ThermalBattery()
@@ -318,6 +386,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.ha = eco_ha()
         self.app = db_app(self.ha)
+        warm(self.ha, self.app)
 
     def tick(self, t):
         self.ha.now = T0 + t
@@ -566,23 +635,24 @@ class HbxCrossCheckTests(Base):
         self.ha.set(R1, "on")
         self.ha.set(R2, "on")              # cloud saw the call at 400
         self.pumps(450)                    # pumps follow
-        self.assertEqual(self.app._stage(T0 + 450), ("on", T0 + 400 - 60))
+        # HA saw it with the 420 poll: two polls back
+        self.assertEqual(self.app._stage(T0 + 450), ("on", T0 + 420 - 120))
 
     def test_relays_on_pumps_not_for_too_long_means_no_boost(self):
         self.tick(0)
         self.ha.now = T0 + 100
         self.ha.set(R1, "on")
         self.ha.set(R2, "on")              # pumps stale/absent
-        self.run_to(100, 210)
+        self.run_to(100, 240)              # visible from the 120 poll
         self.assertEqual(self.ha.writes, [(TARGET, 35.0)])
-        self.tick(240)                     # > 120 s of disagreement
+        self.tick(270)                     # > 120 s of disagreement
         self.assertEqual(self.ha.writes[-1], (TARGET, 27.8))
 
     def test_relay_time_in_future_or_unparseable_means_no_boost(self):
         self.ha.now = T0 + 100
         self.ha.set(R1, "on")
         self.ha.set(R2, "on")
-        self.ha.lc[R2] = T0 + 1000
+        self.ha.rlc[R2] = T0 + 1000
         self.pumps(150)
         self.tick(150)
         self.assertEqual(self.ha.writes, [])
@@ -688,10 +758,10 @@ class StageConfirmTests(Base):
 
     def test_relays_alone_after_confirmed_off_and_unknown_start(self):
         self.tick(0)                           # pumps off since T0-3600
-        self.ha.now = T0 + 100
+        self.ha.now = T0 + 120
         self.ha.set(R1, "on")
         self.ha.set(R2, "on")
-        self.assertEqual(self.app._stage(T0 + 100), ("on", T0 + 40))
+        self.assertEqual(self.app._stage(T0 + 120), ("on", T0))
         # first sight both on, then one pump off: no start to keep
         ha = eco_ha()
         ha.set(P1, "on")
@@ -709,7 +779,10 @@ class StageConfirmTests(Base):
         s2 = app._tb["s2"]
         self.assertFalse(s2["both"])
         self.assertEqual(s2["nb_from"], T0 - 3600)
-        self.assertEqual(app._stage(T0 + 5000), ("off", None))
+        # the relays need two HBX samples >= 60 s apart after any start
+        self.assertIsNone(app._stage(T0 + 5000))
+        self.ha.now = T0 + 5040
+        self.assertEqual(app._stage(T0 + 5040), ("off", None))
         self.assertTrue(any("tank boost: stage tracking started" in
                             str(c.args[0])
                             for c in app.log.call_args_list))
@@ -790,7 +863,7 @@ class StageCapTests(Base):
         self.assertEqual(self.raises(), [0])
 
     def test_one_relay_dropping_keeps_the_relay_bound(self):
-        """Relays called at 400 (start 340), pumps at 450: the earlier
+        """Relays called at 400 (HA 420, start 300), pumps at 450: the earlier
         relay bound stays when one relay drops with the pumps still on."""
         self.tick(0)
         self.ha.now = T0 + 400
@@ -798,13 +871,13 @@ class StageCapTests(Base):
         self.ha.set(R2, "on")
         self.pumps(450)
         self.run_to(450, 1000, 10)
-        self.assertEqual(self.app._stage(T0 + 1000), ("on", T0 + 340))
+        self.assertEqual(self.app._stage(T0 + 1000), ("on", T0 + 300))
         self.ha.now = T0 + 1000
         self.ha.set(R1, "off")
         self.run_to(1000, 3300, 10)
-        self.assertEqual(self.app._stage(T0 + 3300), ("on", T0 + 340))
+        self.assertEqual(self.app._stage(T0 + 3300), ("on", T0 + 300))
         # capped restore 2370 s after the relay bound, not the pumps
-        self.assertEqual(self.ha.write_times(27.8)[0], 340 + 2370)
+        self.assertEqual(self.ha.write_times(27.8)[0], 300 + 2370)
         self.assertEqual(self.raises(), [0])
 
     def test_release_needs_both_sources_off(self):
@@ -817,9 +890,10 @@ class StageCapTests(Base):
         self.ha.now = T0 + 3700
         self.ha.set(R1, "off")
         self.ha.set(R2, "off")
-        self.run_to(3700, 3750, 10)            # relays off < 60 s
+        # first off snapshot acquired 3720; span 60 s needs the 3780 one
+        self.run_to(3700, 3770, 10)
         self.assertEqual(kv(self.app)["s2"]["cap"], T0 + 100)
-        self.run_to(3760, 3800, 10)
+        self.run_to(3780, 3800, 10)
         self.assertIsNone(kv(self.app)["s2"]["cap"])
         self.assertEqual(self.app._stage(T0 + 3800), ("off", None))
 
@@ -830,9 +904,9 @@ class StageCapTests(Base):
         self.ha.stall = T0 + 3540              # snapshot stops updating
         self.assertIsNone(self.app._stage(T0 + 3700))
         self.ha.stall = None
-        self.run_to(3700, 3740, 10)            # relays watched 40 s again
+        self.run_to(3700, 3710, 10)            # one sample (3660) again
         self.assertEqual(kv(self.app)["s2"]["cap"], T0 + 100)
-        self.run_to(3750, 3800, 10)
+        self.tick(3720)                        # 3660 + 3720: 60 s span
         self.assertIsNone(kv(self.app)["s2"]["cap"])
 
     def test_cached_relay_on_is_never_a_fresh_budget(self):
@@ -845,6 +919,73 @@ class StageCapTests(Base):
         self.assertIsNone(app._stage(T0 + 100))
 
 
+class RelaySampleTests(Base):
+    """The relays' not-both run counts distinct HBX snapshots (different
+    data_acquired_at): two or more, all fresh, spanning >= 60 s. App ticks
+    re-reading one held snapshot never confirm anything, cap or no cap."""
+
+    def raises(self):
+        return self.ha.write_times(35.0)
+
+    def cold(self):
+        """A fresh start: no relay samples watched yet."""
+        self.ha = eco_ha()
+        self.app = db_app(self.ha)
+
+    def test_held_single_snapshot_never_releases_the_cap(self):
+        StageCapTests.capped(self)
+        self.ha.now = T0 + 3490
+        self.ha.set(R1, "on")                  # seen with the 3540 poll
+        self.ha.set(R2, "on")
+        self.pumps(3500, on=False)
+        self.run_to(3500, 3590, 10)
+        self.assertEqual(self.app._stage(T0 + 3590), ("on", T0 + 100))
+        self.ha.now = T0 + 3550
+        self.ha.set(R1, "off")                 # seen with the 3600 poll,
+        self.ha.set(R2, "off")                 # which HBX then holds
+        self.ha.stall = T0 + 3600
+        self.run_to(3600, 3720, 10)            # fresh (ttl 120) throughout
+        self.assertEqual(kv(self.app)["s2"]["cap"], T0 + 100)
+        self.assertEqual(kv(self.app)["s2"]["r_nb"][2], 1)
+        self.pumps(3730)
+        self.run_to(3730, 6000, 10)
+        self.assertEqual(kv(self.app)["s2"]["cap"], T0 + 100)
+        self.assertEqual(self.raises(), [0])
+
+    def test_gate_holds_with_no_cap(self):
+        self.cold()
+        self.tick(0)                           # one sample (acquired 0)
+        self.run_to(30, 59)
+        self.assertEqual(self.ha.writes, [])
+        self.assertIsNone(kv(self.app)["s2"].get("cap"))
+        self.tick(60)                          # 0 + 60: 60 s span
+        self.assertEqual(self.ha.writes, [(TARGET, 35.0)])
+
+    def test_held_snapshot_with_no_cap_never_boosts(self):
+        self.cold()
+        self.ha.stall = T0
+        self.run_to(0, 3000)
+        self.assertEqual(self.ha.writes, [])
+
+    def test_missed_polls_restart_the_run(self):
+        self.cold()
+        self.tick(0)                           # acquired 0
+        self.tick(200)                         # acquired 180: 180 > 2 polls
+        self.assertEqual(self.ha.writes, [])
+        self.assertEqual(kv(self.app)["s2"]["r_nb"][2], 1)
+        self.tick(240)                         # 180 + 240
+        self.assertEqual(self.ha.writes, [(TARGET, 35.0)])
+
+    def test_poll_landing_mid_read_is_not_one_sample(self):
+        """data_acquired_at changes between the two reads around the
+        relays: re-read once; a feed that changes on every read is no
+        sample at all."""
+        self.cold()
+        acq = iter(range(10 ** 6))
+        self.app._hbx_acq = lambda now: T0 + next(acq) * 60.0
+        self.assertIsNone(self.app._hbx_relays(T0))
+
+
 class AcquisitionTimeTests(Base):
     """The debt clears only on a snapshot acquired after the settle
     deadline: a poll that started before a late raise landed and was
@@ -853,6 +994,7 @@ class AcquisitionTimeTests(Base):
     def test_poll_straddling_the_deadline_does_not_clear(self):
         self.ha.poll, self.ha.latency = 120, 90   # acquired 840, out 930
         self.app.hbx_poll_s, self.app.hbx_ttl_s = 120.0, 240.0
+        warm(self.ha, self.app)
         self.ha.delay = None
         self.tick(0)                           # raise in flight
         self.ha.delay = 0
@@ -1038,7 +1180,11 @@ class RestoreSafetyTests(Base):
         self.ha.set(AWAY, "off")
         self.tick(30)                          # restore write raises too
         self.ha.raise_after = False
-        self.run_to(60, 1000)
+        # it landed, but its outcome was a failure: not an acknowledgement
+        self.run_to(60, 1200)
+        self.assertTrue(kv(self.app)["owe"])
+        self.assertEqual(self.ha.write_times(27.8), [30, 330])
+        self.run_to(1230, 1300)                # 330 + 900: accepted re-send
         self.assertFalse(kv(self.app)["owe"])
         self.assertEqual(self.target(), 27.8)
 
@@ -1132,6 +1278,10 @@ class UnownedCheckTests(Base):
         self.ha.set(TARGET, 27.8)
         self.tick(330)
         self.assertFalse(self.app._reconcile_pending)
+        # no HBX snapshot while the entity was gone: the relays' not-both
+        # run needs two samples >= 60 s apart (acquired 300 and 360)
+        self.assertEqual(self.ha.writes, [])
+        self.tick(360)
         self.assertEqual(self.ha.writes, [(TARGET, 35.0)])
 
 
@@ -1293,7 +1443,8 @@ class SettleSampleTimeTests(Base):
 
 class OneClockSettleTests(Base):
     """Settle is judged on the integration's (HA's) clock only: the
-    snapshot's data_acquired_at against its own target_written_at stamp.
+    snapshot's data_acquired_at against its own write records'
+    written_at.
     A skewed HA clock must not shift the confirmation."""
 
     def _late_raise(self, skew):
@@ -1353,7 +1504,7 @@ class OneClockSettleTests(Base):
         self.tick(0)
         self.ha.set(AWAY, "off")
         self.tick(30)                          # restore stamped seq 2
-        self.ha.wseq, self.ha.wat = 0, None    # HA restarted
+        self.ha.ha_restart()                   # HA restarted
         self.run_to(60, 300)
         self.assertTrue(kv(self.app)["owe"])
         cleared = None
@@ -1376,6 +1527,125 @@ class OneClockSettleTests(Base):
         self.tick(30)                          # restore not stamped
         self.run_to(60, 1200)
         self.assertTrue(kv(self.app)["owe"])
+
+
+class WriteAckTests(Base):
+    """A restore is acknowledged only by an accepted write of normal on
+    each of target, MIN and MAX, numbered past the counter noted before
+    it - never by an older write's stamp."""
+
+    def owe(self):
+        return kv(self.app)["owe"]
+
+    def test_delayed_raise_seq_then_rejected_restore_never_clears(self):
+        """The raise (lands late, at 2000) is recorded but its records only
+        become visible after the app noted the counter for its restore; the
+        restore is rejected by the cloud. The raise's stamp (seq past the
+        noted value) must not acknowledge it."""
+        self.ha.snapshot = True
+        self.ha.wpub = 400                     # records visible 400 s late
+        self.ha.delay = 2000                   # the raise lands at 2000
+        self.tick(0)                           # raise: records seq 1-3
+        self.ha.delay = 0
+        self.ha.cloud_reject = True
+        self.ha.set(AWAY, "off")
+        self.tick(30)                          # noted seq 0; rejected
+        self.assertEqual(kv(self.app)["wseq"], 0)
+        self.run_to(60, 1900)
+        self.assertTrue(self.owe())            # never acknowledged
+        self.assertGreaterEqual(len(self.ha.write_times(27.8)), 6)
+        self.ha.cloud_reject = False           # the cloud accepts again
+        cleared = None
+        for t in range(1930, 6000, 30):
+            self.tick(t)
+            if not self.owe():
+                cleared = t
+                break
+        self.assertIsNotNone(cleared)
+        self.assertEqual(self.ha.mm, {"min": "27.8", "max": "27.8"})
+        self.assertEqual(self.target(), 27.8)
+        self.assertGreater(cleared, 2000 + 900)   # after the raise landed
+
+    def test_failed_max_leaves_debt_and_retries(self):
+        self.ha.snapshot = True
+        self.tick(0)
+        self.ha.partial = True                 # MIN accepted, MAX fails
+        self.ha.set(AWAY, "off")
+        self.run_to(30, 1500)
+        self.assertTrue(self.owe())
+        self.assertGreaterEqual(len(self.ha.write_times(27.8)), 4)
+
+    def test_in_flight_outcome_never_acknowledges(self):
+        self.ha.snapshot = True
+        self.tick(0)
+        self.ha.inflight = True
+        self.ha.set(AWAY, "off")
+        self.run_to(30, 2000)
+        self.assertTrue(self.owe())
+
+    def test_someone_elses_value_on_a_field_does_not_acknowledge(self):
+        """Our restore accepted, then another writer sets MAX to 30: the
+        MAX record is past our counter but not normal."""
+        self.ha.snapshot = True
+        self.tick(0)
+        self.ha.set(AWAY, "off")
+        self.tick(30)
+        self.ha.wseq += 1
+        self.ha.wlog.append((self.ha.now, "max", {
+            "seq": self.ha.wseq, "written_at": self.ha.now, "kind": "max",
+            "value": 30.0, "ok": True}))
+        self.run_to(60, 300)
+        self.assertTrue(self.owe())
+
+    def test_foreign_value_with_a_normal_read_back_is_not_an_ack(self):
+        """Another writer's accepted 30 on every field, past our counter,
+        while the controller still reads normal: not our restore, so it's
+        re-sent, and only that write can acknowledge."""
+        self.ha.snapshot = True
+        self.tick(0)
+        self.ha.set(AWAY, "off")
+        self.tick(30)
+        for kind in WRITE_KINDS:
+            self.ha.wseq += 1
+            self.ha.wlog.append((self.ha.now, kind, {
+                "seq": self.ha.wseq, "written_at": self.ha.now,
+                "kind": kind, "value": 30.0, "ok": True}))
+        cleared = None
+        for t in range(60, 3000, 30):
+            self.tick(t)
+            if not self.owe():
+                cleared = t
+                break
+        self.assertEqual(self.ha.write_times(27.8)[:2], [30, 330])
+        self.assertIsNotNone(cleared)
+        self.assertGreaterEqual(cleared, 330 + 900)
+
+    def test_records_from_before_our_counter_are_not_an_ack(self):
+        """An older accepted normal on every field (before the counter the
+        app noted), and our own writes never recorded: no ack, ever."""
+        for kind in WRITE_KINDS:
+            self.ha.wseq += 1
+            self.ha.wlog.append((T0 - 7200, kind, {
+                "seq": self.ha.wseq, "written_at": T0 - 7200,
+                "kind": kind, "value": 27.8, "ok": True}))
+        self.ha.stamp = False
+        self.ha.snapshot = True
+        self.tick(0)
+        self.ha.set(AWAY, "off")
+        self.run_to(30, 3000)
+        self.assertTrue(self.owe())
+        self.assertEqual(self.ha.mm, {"min": "27.8", "max": "27.8"})
+
+    def test_malformed_records_are_not_an_ack(self):
+        self.ha.snapshot = True
+        self.tick(0)
+        self.ha.set(AWAY, "off")
+        self.tick(30)
+        for vis, kind, rec in self.ha.wlog:
+            rec["ok"] = "yes"                  # not a bool
+        self.run_to(60, 1200)
+        self.assertTrue(self.owe())            # re-sent, not acknowledged
+        self.assertEqual(self.ha.write_times(27.8), [30, 330])
 
 
 class ProtectiveRestoreTests(Base):

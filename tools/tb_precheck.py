@@ -89,18 +89,34 @@ def main():
         v = num(ta.get(k))
         if v is None or abs(v - NORMAL) >= 0.25:
             stop.append("%s not %.1f (needs hass_hbxcontrols >= 2.7.0)" % (k, NORMAL))
-    # write stamp (hass_hbxcontrols >= 2.7.0): the counter must be there;
-    # the time may be null if nothing was written since HA started
+    # write records (hass_hbxcontrols >= 2.7.0): the counter and the
+    # per-field records must be there (empty if nothing was written since
+    # HA started); any record present must be well formed, and a last
+    # write that failed or is still in flight is a STOP
     seq = ta.get("target_write_seq")
     if "target_write_seq" not in ta or isinstance(seq, bool) \
             or not isinstance(seq, int) or seq < 0:
         stop.append("target_write_seq missing/invalid (%r)" % (seq,))
-    if "target_written_at" not in ta or (
-            ta.get("target_written_at") is not None
-            and iso_ts(ta.get("target_written_at")) is None):
-        stop.append("target_written_at missing/unparsable (%r)"
-                    % (ta.get("target_written_at"),))
-    print("write stamp", ta.get("target_written_at"), "| seq", seq)
+    lw = ta.get("last_target_write")
+    if not isinstance(lw, dict):
+        stop.append("last_target_write missing/invalid (%r)" % (lw,))
+        lw = {}
+    for kind, w in sorted(lw.items()):
+        ok = isinstance(w, dict) and kind in ("target", "min", "max")
+        if ok:
+            wq, wv = w.get("seq"), num(w.get("value"))
+            ok = (isinstance(wq, int) and not isinstance(wq, bool)
+                  and iso_ts(w.get("written_at")) is not None
+                  and wv is not None and w.get("ok") in (True, False, None))
+        if not ok:
+            stop.append("last_target_write[%s] malformed (%r)" % (kind, w))
+        elif w.get("ok") is not True:
+            stop.append("last %s write not accepted (ok=%r, %.1f)"
+                        % (kind, w.get("ok"), wv))
+        elif abs(wv - NORMAL) >= 0.25:
+            stop.append("last %s write was %.1f, not %.1f"
+                        % (kind, wv, NORMAL))
+    print("write records", lw, "| seq", seq)
     acq = iso_ts(ta.get("data_acquired_at"))
     if acq is None or not -60 <= t - acq <= 120:
         stop.append("HBX snapshot not current (data_acquired_at %s)"

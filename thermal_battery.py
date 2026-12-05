@@ -225,7 +225,12 @@ class ThermalBattery(hass.Hass):
         # or the lag can't be trusted.
         self.stage_pumps = list(tb.get("stage_pumps") or [])
         self.stage_links = list(tb.get("stage_links") or [])
+        # the relays are read from the tank-target entity's polled_relays
+        # (one HBX poll, with its data_acquired_at); stage_relays (the
+        # binary sensors, published apart) are only an extra earlier bound
         self.stage_relays = list(tb.get("stage_relays") or [])
+        self.stage_relay_keys = list(
+            tb.get("stage_relay_keys") or ["stage_1", "stage_2"])
         self.stage_delay_s = float(tb.get("stage_start_delay_min", 5)) * 60
         # a pumps-off spell shorter than this doesn't reset the stage start
         self.stage_off_confirm_s = float(tb.get("stage_off_confirm_s", 60))
@@ -2423,7 +2428,7 @@ class ThermalBattery(hass.Hass):
         # and the relays' off-watch / observed transition start over (the
         # cap itself is kept)
         self._stage_observe(now, None)
-        self._stage_save(r_nb=None, r_ok=False)
+        self._stage_save(r_nb=None)
         comp = self._stage_comp()
         run_from = None
         if comp is False:
@@ -2531,55 +2536,49 @@ class ThermalBattery(hass.Hass):
             self._tb_save_soft()
 
     def _hbx_stage(self, now):
-        """-> (relays_both_on, earliest start) from the HBX relays;
-        raises ValueError when they can't be read."""
+        """-> earliest start bound from the HBX relay binary sensors when
+        HA shows both on, else None; raises ValueError when they can't be
+        read. Only ever an extra earlier bound: their states are published
+        apart from data_acquired_at, so they never count as a sample."""
         if not self.stage_relays:
-            return False, None
+            return None
         sts = [self.get_state(e, attribute="all") or {}
                for e in self.stage_relays]
         vals = [s.get("state") for s in sts]
         if any(v not in ("on", "off") for v in vals):
             raise ValueError("HBX stage relays %s" % vals)
         if not all(v == "on" for v in vals):
-            return False, None
+            return None
         lcs = [_parse_iso(s.get("last_changed")) for s in sts]
         if any(ts is None or ts > now + 60 for ts in lcs):
             raise ValueError("HBX stage relay times %s" % lcs)
         # HA's last_changed is when the snapshot showing the relays on was
         # published: acquired up to a poll's latency earlier, and the relay
         # closed after the previous poll was acquired, another poll back.
-        # Two polls back is an earlier bound while publish latency < poll.
-        return True, max(lcs) - 2 * self.hbx_poll_s
+        return max(lcs) - 2 * self.hbx_poll_s
 
     def _hbx_relays(self, now):
-        """-> (relays_both_on, earliest start, acquisition time of the HBX
-        snapshot they come from (HA clock)), or None when they can't be
-        trusted right now (unreadable, odd times, or the integration's
-        snapshot isn't current)."""
-        if not self.stage_relays:
-            return False, None, None
+        """-> (relays_both_on, acquisition time (HA clock)) of the current
+        HBX snapshot, read from ONE state object: the tank target's
+        polled_relays and data_acquired_at come from the same poll. None
+        when it can't be trusted (stale, missing, or a relay unreadable).
+        (False, None) when relays aren't used."""
+        if not self.stage_relay_keys:
+            return False, None
         try:
-            # the relays and data_acquired_at are read separately: only a
-            # pair read with no new snapshot published in between is one
-            # sample (a poll landing mid-read gets one retry)
-            acq = self._hbx_acq(now)
-            for _ in range(2):
-                if acq is None:
-                    return None
-                on, start = self._hbx_stage(now)
-                after = self._hbx_acq(now)
-                if after == acq:
-                    return on, start, acq
-                acq = after
-            return None
+            at = (self.get_state(self.boost_entity, attribute="all")
+                  or {}).get("attributes") or {}
+            acq = self._hbx_fresh(at, now)
+            pr = at.get("polled_relays")
+            if acq is None or not isinstance(pr, dict):
+                return None
+            vals = [pr.get(k) for k in self.stage_relay_keys]
+            if any(not isinstance(v, bool) for v in vals):
+                return None
+            return all(vals), acq
         except Exception as exc:  # noqa: BLE001
             self.log("stage cross-check: %s" % exc, level="DEBUG")
             return None
-
-    def _hbx_acq(self, now):
-        at = (self.get_state(self.boost_entity, attribute="all")
-              or {}).get("attributes") or {}
-        return self._hbx_fresh(at, now)
 
     def _stage_save(self, **kw):
         """Persist the cap/relay fields only (pump fields move on
@@ -2613,16 +2612,33 @@ class ThermalBattery(hass.Hass):
             return None
         rel = self._hbx_relays(now)
         if rel is None:
+            # a gap: the off-watch starts over; a known relay start stays
+            # (if they cycled unseen it's only earlier than the real one)
             self._mm_since = None
-            self._stage_save(r_nb=None, r_ok=False)
+            self._stage_save(r_nb=None)
             return None
-        relays_on, hbx_start, acq = rel
+        relays_on, acq = rel
         r_nb = _relay_run(s2.get("r_nb"))
+        r_on = _num(s2.get("r_on"))
+        hbx_start = None
         if relays_on:
-            r_ok = bool(s2.get("r_ok")) or r_nb is not None
+            if r_nb is not None:
+                # observed off->on: they closed after the last not-both
+                # sample was acquired
+                r_on = r_nb[1] if r_on is None else min(r_on, r_nb[1])
             r_nb = None
-        elif self.stage_relays:
-            r_ok = False
+            try:
+                hbx_start = self._hbx_stage(now)
+            except ValueError as exc:
+                self.log("stage cross-check: %s" % exc, level="DEBUG")
+                self._mm_since = None
+                self._stage_save(r_on=r_on)
+                return None
+            if r_on is not None:
+                hbx_start = (r_on if hbx_start is None
+                             else min(r_on, hbx_start))
+        elif self.stage_relay_keys:
+            r_on = None
             # the not-both run is counted in distinct HBX samples (their
             # acquisition times, HA's clock), not in ticks: a snapshot held
             # unchanged is one observation however long it's looked at. A
@@ -2634,8 +2650,8 @@ class ThermalBattery(hass.Hass):
             elif acq > r_nb[1]:
                 r_nb = [r_nb[0], acq, r_nb[2] + 1]
         else:
-            r_ok, r_nb = False, None
-        if not self.stage_relays:
+            r_on, r_nb = None, None
+        if not self.stage_relay_keys:
             relay_off_conf = True
         else:
             # >= 2 distinct samples, current and valid, relays not both
@@ -2649,7 +2665,7 @@ class ThermalBattery(hass.Hass):
         pump_off = comp is False and self._off_confirmed(p2)
         if pump_off and relay_off_conf:
             self._mm_since = None
-            self._stage_save(cap=None, r_nb=r_nb, r_ok=r_ok)
+            self._stage_save(cap=None, r_nb=r_nb, r_on=r_on)
             return ("off", None)
         bounds = []
         since = p2.get("since")
@@ -2657,7 +2673,8 @@ class ThermalBattery(hass.Hass):
             bounds.append(float(since))
         if cap is not None:
             bounds.append(cap)
-        if relays_on and (bounds or r_ok):
+        if relays_on and hbx_start is not None and (bounds
+                                                    or r_on is not None):
             bounds.append(min(hbx_start, now))
         mismatch = relays_on and not comp
         if mismatch:
@@ -2667,10 +2684,10 @@ class ThermalBattery(hass.Hass):
             self._mm_since = None
         if (not pump_off and since is None and cap is None) or not bounds:
             # no trustworthy start
-            self._stage_save(r_nb=r_nb, r_ok=r_ok)
+            self._stage_save(r_nb=r_nb, r_on=r_on)
             return None
         start = min(bounds)
-        self._stage_save(cap=start, r_nb=r_nb, r_ok=r_ok)
+        self._stage_save(cap=start, r_nb=r_nb, r_on=r_on)
         if mismatch and now - self._mm_since > self.stage_mismatch_s:
             return None     # the cloud says stage 2, the pumps don't
         return ("on", start)

@@ -98,12 +98,15 @@ class FakeHA:
         self.rlc = {}        # forced relay last_changed
         self.rhist = {}      # HBX relay -> [(t, value)]: the controller's
         #                      history; HA shows it as of the snapshot
+        self.stagger = False  # relay binary sensors lag the target's
+        #                       snapshot by one poll (published apart)
+        self.no_relays = False  # integration without polled_relays
 
     def relay_view(self, entity):
         """(value, last_changed) of an HBX relay as HA shows it: from the
         same poll as data_acquired_at; HA saw a change when the first
         poll acquired after it was published."""
-        a = self.acquired()
+        a = self.acquired() - (self.poll if self.stagger else 0)
         val, lc = None, None
         for t, v in self.rhist.get(entity, []):
             if t > a and val is not None:
@@ -113,6 +116,16 @@ class FakeHA:
                      T0 + -(-(t - T0) // self.poll) * self.poll)
                 val, lc = v, (t if t <= T0 - 3600 else g + self.latency)
         return val, lc
+
+    def relay_at(self, entity, at):
+        """The relay as the poll acquired at `at` read it (True/False,
+        None = unreadable)."""
+        val = None
+        for t, v in self.rhist.get(entity, []):
+            if t > at:
+                break
+            val = v
+        return {"on": True, "off": False}.get(val)
 
     def _changed(self, entity, old, new):
         if old == new:
@@ -173,6 +186,8 @@ class FakeHA:
         self.override.pop(TARGET, None)
 
     def drop(self, entity):
+        if entity in (R1, R2):
+            self.rhist.setdefault(entity, []).append((self.now, None))
         old = self.real.pop(entity, None)
         self._changed(entity, old, None)
 
@@ -229,6 +244,12 @@ class FakeHA:
                 hot_tank_max_temp=None if hi is None else float(hi),
                 data_acquired_at=iso(a + k),
                 **self._write_attrs())
+            if not self.no_relays:
+                s["attributes"]["polled_relays"] = {
+                    "stage_1": self.relay_at(R1, a),
+                    "stage_2": self.relay_at(R2, a),
+                    "backup": {"on": True, "off": False}.get(
+                        self.real.get(BACKUP))}
         if attribute == "all":
             return s
         if attribute:
@@ -355,6 +376,7 @@ def db_app(ha=None, db=None):
     app.boost_temp, app.boost_normal, app.boost_ahead = 35.0, 27.8, 6.0
     app.stage_pumps, app.stage_links = [P1, P2], [L1, L2]
     app.stage_relays = [R1, R2]
+    app.stage_relay_keys = ["stage_1", "stage_2"]
     app.stage_delay_s, app.stage_off_confirm_s = float(DELAY), 60.0
     app.stage_mismatch_s = 120.0
     app.lag_entity = LAG
@@ -630,7 +652,7 @@ class HbxCrossCheckTests(Base):
     """The HBX relays can only make the start earlier, or stop a boost."""
 
     def test_relays_earlier_than_pumps_move_the_start_back(self):
-        self.tick(0)
+        self.run_to(0, 390)                # not-both samples to 360
         self.ha.now = T0 + 400
         self.ha.set(R1, "on")
         self.ha.set(R2, "on")              # cloud saw the call at 400
@@ -739,6 +761,7 @@ class StageConfirmTests(Base):
         disagreement, then no boost."""
         self.tick(0)
         self.pumps(100)
+        self.run_to(100, 2990)             # relays watched: not-both
         self.ha.now = T0 + 3000
         self.ha.set(P1, "off")
         self.ha.set(R1, "on")
@@ -865,7 +888,7 @@ class StageCapTests(Base):
     def test_one_relay_dropping_keeps_the_relay_bound(self):
         """Relays called at 400 (HA 420, start 300), pumps at 450: the earlier
         relay bound stays when one relay drops with the pumps still on."""
-        self.tick(0)
+        self.run_to(0, 390)
         self.ha.now = T0 + 400
         self.ha.set(R1, "on")
         self.ha.set(R2, "on")
@@ -976,14 +999,76 @@ class RelaySampleTests(Base):
         self.tick(240)                         # 180 + 240
         self.assertEqual(self.ha.writes, [(TARGET, 35.0)])
 
-    def test_poll_landing_mid_read_is_not_one_sample(self):
-        """data_acquired_at changes between the two reads around the
-        relays: re-read once; a feed that changes on every read is no
-        sample at all."""
+    def test_staggered_publication_never_counts_an_old_off(self):
+        """HA publishes the relay binary sensors apart from the target's
+        snapshot. At the 3660 poll the new data_acquired_at is out while
+        the binary sensors still show the 3600 poll's 'off': read from
+        them, that old 'off' would be a second sample spanning 60 s and
+        release the cap. The relays come from polled_relays, with that
+        snapshot's own time, so the 3660 sample is 'on' and the cap stays."""
+        self.ha.stagger = True
+        StageCapTests.capped(self)
+        self.ha.now = T0 + 3490
+        self.ha.set(R1, "on")                  # acquired with 3540
+        self.ha.set(R2, "on")
+        self.pumps(3500, on=False)
+        self.run_to(3500, 3590, 10)
+        self.ha.now = T0 + 3550
+        self.ha.set(R1, "off")                 # acquired with 3600 only
+        self.ha.set(R2, "off")
+        self.run_to(3550, 3600, 10)
+        self.ha.now = T0 + 3610
+        self.ha.set(R1, "on")                  # acquired with 3660
+        self.ha.set(R2, "on")
+        self.run_to(3610, 3660, 10)
+        bs = [self.ha.get_state(e) for e in (R1, R2)]
+        self.assertEqual(bs, ["off", "off"])   # binary sensors: one behind
+        self.assertEqual(self.ha.get_state(TARGET, attribute="all")[
+            "attributes"]["polled_relays"]["stage_1"], True)
+        self.assertEqual(kv(self.app)["s2"]["cap"], T0 + 100)
+        self.pumps(3670)
+        self.run_to(3670, 6000, 10)
+        self.assertEqual(kv(self.app)["s2"]["cap"], T0 + 100)
+        self.assertEqual(self.raises(), [0])
+
+    def test_relay_start_is_the_last_off_sample(self):
+        """An observed off->on: the relays closed after the last sample
+        that showed them not both on (acquired 120), not when the 'on'
+        sample was taken (180)."""
+        self.app.stage_relays = []             # polled_relays only
+        self.run_to(0, 170)                    # off samples to 120
+        self.ha.now = T0 + 130
+        self.ha.set(R1, "on")                  # acquired with 180
+        self.ha.set(R2, "on")
+        self.ha.now = T0 + 180
+        self.assertEqual(self.app._stage(T0 + 180), ("on", T0 + 120))
+        self.assertEqual(kv(self.app)["s2"]["r_on"], T0 + 120)
+
+    def test_relays_and_their_time_are_one_read(self):
+        """The relays and data_acquired_at come from one get_state call
+        on the target; the binary sensors are never read for the
+        sample."""
         self.cold()
-        acq = iter(range(10 ** 6))
-        self.app._hbx_acq = lambda now: T0 + next(acq) * 60.0
+        seen = []
+        orig = self.ha.get_state
+
+        def spy(entity, attribute=None):
+            seen.append(entity)
+            return orig(entity, attribute)
+        self.app.get_state = spy
+        self.assertEqual(self.app._hbx_relays(T0), (False, T0))
+        self.assertEqual(seen, [TARGET])
+
+    def test_missing_or_unreadable_payload_is_a_gap(self):
+        self.cold()
+        self.ha.no_relays = True               # integration < 2.7.0
         self.assertIsNone(self.app._hbx_relays(T0))
+        self.run_to(0, 300)
+        self.assertEqual(self.ha.writes, [])
+        self.ha.no_relays = False
+        self.ha.drop(R2)                       # the poll read no stage 2
+        self.ha.now = T0 + 300
+        self.assertIsNone(self.app._hbx_relays(self.ha.now + 60))
 
 
 class AcquisitionTimeTests(Base):

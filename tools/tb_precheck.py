@@ -117,6 +117,17 @@ def main():
             stop.append("last %s write was %.1f, not %.1f"
                         % (kind, wv, NORMAL))
     print("write records", lw, "| seq", seq)
+    # the relays the app reads (same poll as data_acquired_at)
+    pr = ta.get("polled_relays")
+    print("polled_relays", pr)
+    if not isinstance(pr, dict):
+        stop.append("polled_relays missing (needs hass_hbxcontrols >= 2.7.0)")
+    else:
+        for k in ("stage_1", "stage_2"):
+            if not isinstance(pr.get(k), bool):
+                stop.append("polled_relays[%s] not true/false (%r)" % (k, pr.get(k)))
+        if pr.get("backup") is not False:
+            stop.append("polled_relays backup not false (%r)" % (pr.get("backup"),))
     acq = iso_ts(ta.get("data_acquired_at"))
     if acq is None or not -60 <= t - acq <= 120:
         stop.append("HBX snapshot not current (data_acquired_at %s)"

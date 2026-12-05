@@ -52,9 +52,155 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
   capped (can't get its full charge), the ECO-600 tank target is raised
   toward `temp`, never more than `max_ahead_c` above the tank so the
   backup's differential can't trip. It is put back to `normal` when no
-  capped zone is charging, on home mode, backup, window end or reload, and
-  retried until the ECO-600 confirms. Events: `tank_target`,
-  `tank_restore`.
+  capped zone is charging, on home mode, backup, window end, reload, or
+  when anything it depends on can't be read. Higher raises go out at most
+  once per 5 min; a lower request (the tank fell) and every restore go out
+  at once. Events: `tank_target`, `tank_restore`, `tank_unowned_boost`,
+  `tank_protect`.
+  - *HBX integration dependency.* The HBX service writes the hot-tank MIN
+    and then the MAX setting (two calls), and the target entity shows the
+    controller's computed target, which could hide a split pair, and the
+    state shows a written value optimistically. The app needs
+    `hass_hbxcontrols` >= 2.7.0, which puts one poll's unmodified values
+    on the target entity: `polled_target`, `hot_tank_min_temp`,
+    `hot_tank_max_temp`, and `data_acquired_at` - when that poll's device
+    request started, so never later than the cloud read them - plus
+    `last_target_write` / `target_write_seq`: per field (`target`, `min`,
+    `max`) the integration's last write - its sequence number, when it
+    was dispatched (`written_at`, stamped before the request, HA's
+    clock), the value, and its outcome (`ok`: true accepted by the cloud,
+    false rejected, null in flight) - and a counter of those writes (it
+    restarts with HA) - and `polled_relays`: the ECO's stage relays and
+    backup (`stage_1`, `stage_2`, `backup`: true/false, null unreadable)
+    as that same poll read them. A value
+    counts as read back only when all three show it in a current snapshot
+    (`data_acquired_at` no older than 2 x `hbx_poll_s`). Boost needs
+    all three readable and finite, and the backup off on BOTH sources:
+    the backup entity explicitly `off` (unavailable is not off) AND the
+    current snapshot's `polled_relays.backup` false (HA publishes the
+    entity apart from the snapshot, so it can still read `off` after a
+    poll saw the backup on; missing, null or stale = not off).
+  - *Stage timing.* The ECO-600 fires the electric backup when its backup
+    lag (`lag_entity`, in min, read each time, never written) runs out
+    with the 2nd HP stage on and the tank short of target. The lag runs
+    from the ECO's call of the second HP (5 of 5 backup starts Nov 28 -
+    Dec 4 came 30.0 min after the second HBX relay). The HBX cloud feed
+    can't time that: its polls are cloud data, not proof the stage data is
+    current. So the stage is timed from the Arctic units' own
+    water pumps (`stage_pumps`, hass-macon, local push ~1 Hz): a called
+    unit's pump starts within ~30 s of its relay (122 of 124 calls over 10 days), the
+    compressor can take 2 min and cycles mid-call, so it isn't used. Both
+    pumps on = 2nd stage on. The Macon doesn't expose the ECO's call input
+    itself, so `stage_start_delay_min` (5) is taken off the budget for the
+    pump following the call.
+    - Only observations count: a `state_changed` event (its old and new
+      value, at HA's `last_changed`), or a read at startup. AppDaemon 4.5
+      stops the app when its HA link fails and re-initializes it once HA's
+      states are reloaded. In between (`plugin_stopped`), or while a unit
+      link (`stage_links`) is off or a pump isn't on/off, the stage is
+      unknown.
+    - The start of a both-on spell is the last observation of the
+      not-both run before it, a lower bound. A not-both run counts only
+      once it has been observed continuously, with valid data, for
+      `stage_off_confirm_s` (60): an unknown reading (HA link down, a unit
+      link off, a pump neither on nor off, the app restarting) ends the
+      run, and an unconfirmed run keeps the previous start - and its
+      capped budget - so a short pump blip can't grant a fresh one. At
+      startup the run's start is the latest HA `last_changed` of the pumps
+      and links (HA kept watching). If the app never saw the stage start
+      (first sight is both on, no earlier record), there's no boost until
+      it has. The tracking is persisted (kv `tank_boost.s2`).
+    - The HBX relays cross-check it and can only move the start earlier.
+      They are read only from the target entity's `polled_relays`
+      (`stage_relay_keys`, default `stage_1`, `stage_2`), in the same
+      state object as that poll's `data_acquired_at`: HA publishes the
+      relay binary sensors apart from the target, so a new
+      `data_acquired_at` can be out while they still show the previous
+      poll. Both on -> start = min(pump start, the acquisition time of
+      the last snapshot that showed them not both on - they closed after
+      it). A relay 'on' never seen to start (first sight on, or after a
+      reload) is never a start of its own; the binary sensors
+      (`stage_relays`) only add a further earlier bound while they show
+      both on (`last_changed` - two polls). Relays on while the pumps
+      aren't for over `stage_mismatch_s` (120), `polled_relays` missing
+      or a stage relay unreadable, or an HBX snapshot that isn't current
+      -> no boost.
+    - *Episode cap.* The earliest start found for a stage-2 episode
+      (`cap`, persisted in `tank_boost.s2`) holds through disagreements,
+      blips and reloads - each answer can only move it earlier. It is
+      released only when the episode is seen to end on both sources:
+      the pumps confirmed off (above) AND the HBX relays not both on in
+      at least two distinct, current snapshots (different
+      `data_acquired_at`, each no older than 2 polls, none further apart
+      than 2 polls) whose acquisition times span `stage_off_confirm_s`.
+      App ticks re-reading one held snapshot add nothing. A stale or
+      unreadable HBX snapshot, or a missed poll, is a gap that restarts
+      the relay watch; so does an app restart. This gate holds with no
+      cap too: after any start, no boost until two such snapshots show
+      the relays not both on. Relays and acquisition time come from one
+      read of one entity, so they are always the same poll. HA's
+      `last_changed` can date a pump-off run at startup, but can't
+      release the cap while the relays say on.
+    - Budget: stage on, `start - delay + lag - now`; off, `lag - delay`.
+      Boost ends while more than `restore_margin_min` (15) + one tick is
+      left, and doesn't start inside that. No boost (and a running one is
+      restored) when the stage, its start or the lag (non-numeric, <= 0,
+      infinite or not in min) can't be trusted.
+  - *Guarantee.* With the app and AppDaemon's HA link running, the first
+    restore is sent at least `restore_margin_min` before the earliest
+    moment the lag can expire (pump timing, less 5 min for the call), and
+    re-sent every 5 min while it doesn't read normal (3 sends within the
+    15 min). What the app can't see: hass-macon holding a stale pump state
+    without going unavailable (its websocket heartbeat is 45 s), or the
+    HBX cloud's delay applying a write. If the app or AppDaemon is down,
+    nothing is sent until it starts.
+  - *Protective restore.* While a boost is out, each tick checks what the
+    ECO reports, not what was asked: a target more than `max_ahead_c` +
+    0.5 C above the tank, or - on a poll taken after the optimistic
+    display of the last write - MIN != MAX or anything above the last
+    value asked (an earlier, higher raise landing late). Any of them
+    restores at once, bypassing the raise throttle (`tank_protect`).
+  - *Restore.* Every restore sends `normal`, whatever the target reads (a
+    raise still in flight may land later). The HBX integration shows a
+    written value at once and for max(2 x scan interval, 120 s), then the
+    controller's own value, so the debt clears only when a poll *taken*
+    `restore_settle_min` (15) after the integration dispatched the last
+    write shows target, MIN and MAX at normal. The app notes
+    `target_write_seq` just before each write; only `last_target_write`
+    records with a higher seq are ours. The debt clears only when all
+    three - our last `target`, our last `min` AND our last `max` write
+    records - are `ok: true` with the normal value, and the snapshot
+    was acquired `restore_settle_min` after the latest of those writes
+    (`data_acquired_at` >= `written_at` + settle; both the integration's,
+    HA's clock: no comparison between the AppDaemon and HA clocks). A
+    rejected, in-flight, missing or foreign record (another value, an
+    older seq, HA restarted) never confirms: the restore is re-sent every
+    5 min, which records it again. A non-normal read re-sends every 5 min. A debt from a raise
+    of ours (`verify: pair`) can only be cleared that way: if the
+    integration is rolled back to one without MIN/MAX, the app keeps
+    re-sending and alerts, and an operator has to hand it off (runbook).
+    Only legacy debts (pre-kv, or found on an old integration) confirm on
+    the target alone. The tank path is its own callback, registered first
+    at start, and runs before (and apart from) every other check, so a
+    failed read or a zone crash can't block it.
+  - *Restore debt.* Kv `tank_boost` records the debt (entity, normal value,
+    last raise) before every raise, so a crash, reload, config change or
+    disabled boost still restores it. At startup, before any other work,
+    an owed restore is re-sent. With boost enabled and no debt, a target
+    above `normal` with no record of ours is restored and logged
+    (`tank_unowned_boost`); until a current poll with target, MIN and MAX
+    can be read (target alone on an old integration) that check stays
+    pending, boost is blocked and `quiesced` is false. The debt is saved
+    before the unowned value is logged; if it can't be saved, the check
+    stays pending. `terminate` sends the restore but keeps the debt for
+    the next start. A pending restore blocks re-boosting. Once the restore
+    has been sent, `quiesced` can be true (so bdl_modes' 15 min handoff
+    isn't held up by the settle time), and `tank_restore_settling` stays
+    true until the debt clears. Alert (once per
+    incident, across reloads): the target still isn't normal
+    `restore_alert_min` (10) into a restore, or isn't confirmed 10 min
+    after settle; plus the 2 min problem hold (longer within 5 min of
+    start). "Recovered" is sent when it's confirmed.
 - **Backstop.** Outside charging, thermostats sit at `away_setpoint` (12 °C).
   Any heat they add on their own is recorded as **unplanned**.
 - **Grading** happens every morning at `grade_time` and covers the previous
@@ -229,6 +375,17 @@ The margin covers the model's own error: per zone, the `margin.quantile` of
 `margin.days`, kept in `[0, margin.max_c]` (`margin.default_c` until a zone
 has `margin.min_n` scored nights). Overshoot for `k` learning is judged
 against the same raised aim.
+Nights the model wasn't predicting don't count: home mode, manual
+setpoints, overrides during a charge, partial cycles, too few night
+samples, or home mode within `margin.home_settle_h` (48 h) before the
+decision (the slab state is off for about a day after a home week). The
+reason is stored in `decisions.excluded` ('' = counted, NULL = unknown,
+not counted). A night is only counted when its cycle was graded and the
+app saw away mode (no home sample, and away samples covering at least
+`min_sample_coverage` of the span); missing history stays NULL. Each start
+classifies any scored rows still NULL in one transaction, after the
+tank-target recovery; a failure is logged and doesn't stop the app.
+`tools/margin_backtest.py` replays margin variants over the DB.
 The default history is seven days so recent errors are not diluted by old,
 mild nights. The quantile rounds upward between observed ranks, rather than
 selecting a smaller error. This is a bounded error allowance, not a claim
@@ -294,7 +451,11 @@ restarts don't send pushes. Each push is also logged as a
 
 - `sensor.thermal_battery_status`: `dry_run` / `idle` / `charging` / `home`.
   Attribute `quiesced` is true once home mode has ended every session, every
-  setpoint restore is confirmed and the tank boost is back to normal.
+  setpoint restore is confirmed, no boost is running, and any tank restore
+  has at least been sent (`tank_reconcile_pending` false). While the tank
+  restore waits out its settle time, `tank_restore_settling` (and
+  `tank_restore_owed`) are true; the app keeps re-sending normal until
+  it's confirmed.
   [bdl_modes](https://github.com/sslivins/appdaemon-bdl-modes) waits for it
   before writing thermostats.
   Attributes include the plan, window, observed `charge_duty`, and the
@@ -317,6 +478,7 @@ SQLite `thermal_battery.db` in the app directory has these tables:
 - `predictions`: shadow predictor output and scores (`model_low`,
   `slab_low`, `slab_t`)
 - `decisions`: shadow charge decision at window open and its grade
+  (`excluded`: why it's kept out of the margin)
 - `loop_calls`: per heat call, the return dip, dip time, loop transit time
   and plateau
 - `cycles`: one graded row per zone per day

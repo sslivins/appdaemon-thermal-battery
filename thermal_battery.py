@@ -691,11 +691,21 @@ class ThermalBattery(hass.Hass):
             return False
         return str(self.get_state(self.backup_entity)) == "on"
 
-    def _backup_off(self):
-        """Explicitly off (not unavailable/unknown) - the boost needs it."""
+    def _backup_off(self, now):
+        """The boost needs the backup explicitly off on BOTH sources: the
+        backup entity reads 'off' (not unavailable/unknown) AND the
+        current HBX snapshot's polled_relays.backup is False (same poll
+        as data_acquired_at; HA publishes the entity apart, so it can
+        still show 'off' after a poll saw the backup on)."""
         if not self.backup_entity:
             return False
-        return str(self.get_state(self.backup_entity)) == "off"
+        if str(self.get_state(self.backup_entity)) != "off":
+            return False
+        at = (self.get_state(self.boost_entity, attribute="all")
+              or {}).get("attributes") or {}
+        pr = at.get("polled_relays")
+        return (self._hbx_fresh(at, now) is not None
+                and isinstance(pr, dict) and pr.get("backup") is False)
 
     def _backup_off_since(self, now):
         """When the backup last changed state (so a restart doesn't restart
@@ -2712,7 +2722,7 @@ class ThermalBattery(hass.Hass):
         or unusable read makes the boost ineligible."""
         live = self.live
         if not (self.boost_enabled and live and self._is_away()
-                and self._backup_off() and self._in_window(now)
+                and self._backup_off(now) and self._in_window(now)
                 and any(zs["session"] and not zs["session"].get("probe")
                         and zs.get("capped")
                         for zs in live["zones"].values())):

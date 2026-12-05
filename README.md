@@ -75,8 +75,11 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
     as that same poll read them. A value
     counts as read back only when all three show it in a current snapshot
     (`data_acquired_at` no older than 2 x `hbx_poll_s`). Boost needs
-    all three readable and finite, and the backup entity explicitly `off`
-    (unavailable is not off).
+    all three readable and finite, and the backup off on BOTH sources:
+    the backup entity explicitly `off` (unavailable is not off) AND the
+    current snapshot's `polled_relays.backup` false (HA publishes the
+    entity apart from the snapshot, so it can still read `off` after a
+    poll saw the backup on; missing, null or stale = not off).
   - *Stage timing.* The ECO-600 fires the electric backup when its backup
     lag (`lag_entity`, in min, read each time, never written) runs out
     with the 2nd HP stage on and the tank short of target. The lag runs

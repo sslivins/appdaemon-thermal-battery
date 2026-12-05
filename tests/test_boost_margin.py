@@ -96,6 +96,7 @@ class FakeHA:
         self.mm_log = []     # (t, seq, part, value): the controller's history
         self._seq = 0
         self.rlc = {}        # forced relay last_changed
+        self.bhist = []      # [(t, "on"/"off"/None)]: the polled backup
         self.rhist = {}      # HBX relay -> [(t, value)]: the controller's
         #                      history; HA shows it as of the snapshot
         self.stagger = False  # relay binary sensors lag the target's
@@ -127,6 +128,15 @@ class FakeHA:
             val = v
         return {"on": True, "off": False}.get(val)
 
+    def backup_at(self, at):
+        """The backup as the poll acquired at `at` read it."""
+        val = None
+        for t, v in self.bhist:
+            if t > at:
+                break
+            val = v
+        return {"on": True, "off": False}.get(val)
+
     def _changed(self, entity, old, new):
         if old == new:
             return
@@ -152,6 +162,8 @@ class FakeHA:
         self.attrs[entity] = attrs
         if entity in (R1, R2):
             self.rhist.setdefault(entity, []).append((self.now, str(value)))
+        if entity == BACKUP:
+            self.bhist.append((self.now, str(value)))
         if entity == TARGET:
             self.mm = {"min": str(value), "max": str(value)}
             self._log("min", value)
@@ -248,8 +260,7 @@ class FakeHA:
                 s["attributes"]["polled_relays"] = {
                     "stage_1": self.relay_at(R1, a),
                     "stage_2": self.relay_at(R2, a),
-                    "backup": {"on": True, "off": False}.get(
-                        self.real.get(BACKUP))}
+                    "backup": self.backup_at(a)}
         if attribute == "all":
             return s
         if attribute:
@@ -1043,6 +1054,48 @@ class RelaySampleTests(Base):
         self.ha.now = T0 + 180
         self.assertEqual(self.app._stage(T0 + 180), ("on", T0 + 120))
         self.assertEqual(kv(self.app)["s2"]["r_on"], T0 + 120)
+
+    def test_staggered_backup_publication_blocks_the_raise(self):
+        """The poll acquired at 60 saw the backup on; HA hasn't published
+        the backup entity yet (still 'off'). polled_relays.backup is True
+        -> no raise."""
+        self.cold()
+        self.run_to(0, 50)                     # relay samples, no raise yet
+        self.assertEqual(self.ha.writes, [])
+        self.ha.bhist.append((T0 + 55, "on"))  # polled at 60, entity lags
+        self.run_to(60, 300)
+        self.assertEqual(self.ha.get_state(BACKUP), "off")
+        self.assertIs(self.ha.get_state(TARGET, attribute="all")[
+            "attributes"]["polled_relays"]["backup"], True)
+        self.assertEqual(self.ha.writes, [])
+
+    def test_backup_needs_both_sources_off(self):
+        self.cold()
+        self.app._stage(T0 - 60)
+        self.ha.now = T0 + 60
+        self.app._stage(self.ha.now)
+        self.assertTrue(self.app._backup_off(self.ha.now))
+        cases = {"payload missing": lambda: setattr(self.ha, "no_relays", True),
+                 "payload unreadable": lambda: self.ha.bhist.append(
+                     (T0, None)),
+                 "payload stale": lambda: setattr(self.ha, "stall", T0 - 600),
+                 "entity unavailable": lambda: self.ha.set(
+                     BACKUP, "unavailable")}
+        for name, make in cases.items():
+            with self.subTest(name):
+                self.ha.no_relays, self.ha.stall = False, None
+                self.ha.bhist = [(T0 - 7200, "off")]
+                self.ha.real[BACKUP] = "off"
+                make()
+                self.assertFalse(self.app._backup_off(self.ha.now))
+
+    def test_backup_on_mid_boost_restores(self):
+        self.tick(0)
+        self.assertEqual(self.ha.writes, [(TARGET, 35.0)])
+        self.ha.bhist.append((T0 + 100, "on"))  # polled at 120 only
+        self.run_to(30, 150)
+        self.assertEqual(self.ha.get_state(BACKUP), "off")
+        self.assertEqual(self.ha.writes[-1], (TARGET, 27.8))
 
     def test_relays_and_their_time_are_one_read(self):
         """The relays and data_acquired_at come from one get_state call

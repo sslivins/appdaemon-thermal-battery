@@ -86,6 +86,10 @@ class FakeHA:
         self.poll = 60
         self.stall = None
         self.latency = 0.0
+        self.skew = 0.0      # HA clock - AppDaemon clock (s)
+        self.wseq = 0        # integration write counter / stamp (fake clock)
+        self.wat = None
+        self.stamp = True    # False: the integration never stamps a write
         self.mm_log = []     # (t, seq, part, value): the controller's history
         self._seq = 0
 
@@ -183,8 +187,9 @@ class FakeHA:
         v = self.shown(entity)
         if v is None:
             return None
-        s = {"state": v, "last_reported": iso(self.now),
-             "last_changed": iso(self.lc.get(entity, T0 - 86400)),
+        k = self.skew
+        s = {"state": v, "last_reported": iso(self.now + k),
+             "last_changed": iso(self.lc.get(entity, T0 - 86400) + k),
              "attributes": dict(self.attrs.get(entity, {}))}
         if entity == TARGET and not self.no_mm:
             a = self.acquired()
@@ -195,7 +200,10 @@ class FakeHA:
                 polled_target=None if pt is None else float(pt),
                 hot_tank_min_temp=None if lo is None else float(lo),
                 hot_tank_max_temp=None if hi is None else float(hi),
-                data_acquired_at=iso(a))
+                data_acquired_at=iso(a + k),
+                target_written_at=None if self.wat is None
+                else iso(self.wat + k),
+                target_write_seq=self.wseq)
         if attribute == "all":
             return s
         if attribute:
@@ -208,6 +216,10 @@ class FakeHA:
         self.calls.append((self.now, svc, kw))
         if svc == "number/set_value":
             e, v = kw["entity_id"], kw["value"]
+            if e == TARGET and self.stamp:
+                # the integration stamps before the cloud request
+                self.wseq += 1
+                self.wat = self.now
             parts = ["min"] if (self.partial and e == TARGET) else [
                 "min", "max"]
             if self.delay is not None:
@@ -710,7 +722,127 @@ class StageConfirmTests(Base):
         app = self.reload()
         self.assertEqual(app._stage(T0 + 1030), ("on", T0 + 100))
         self.ha.now = T0 + 1061
-        self.assertEqual(app._stage(T0 + 1061), ("off", None))
+        # pumps confirmed off, but the relays' off-watch restarted with the
+        # app: the cap holds until they've been seen off for 60 s too
+        self.assertEqual(app._stage(T0 + 1061), ("on", T0 + 100))
+        self.ha.now = T0 + 1091
+        self.assertEqual(app._stage(T0 + 1091), ("off", None))
+
+
+class StageCapTests(Base):
+    """The earliest start bound of a stage-2 episode is kept (persisted)
+    through disagreements and reloads, and is released only when both the
+    pumps and the (current) HBX relays have been seen off for 60 s."""
+
+    def raises(self):
+        return self.ha.write_times(35.0)
+
+    def capped(self):
+        self.tick(0)
+        self.pumps(100)                        # relays not yet showing
+        self.run_to(100, 3480)
+        self.assertEqual(self.ha.write_times(27.8)[0], 2470)
+        self.assertEqual(self.raises(), [0])
+
+    def disagree(self):
+        """At 3500 one pump stops while HBX shows both relays on."""
+        self.ha.now = T0 + 3500
+        self.ha.set(P1, "off")
+        self.ha.set(R1, "on")
+        self.ha.set(R2, "on")
+
+    def test_disagreement_resolving_keeps_the_cap(self):
+        self.capped()
+        self.disagree()
+        self.run_to(3500, 3580, 10)
+        self.ha.now = T0 + 3590
+        self.ha.set(P1, "on")                  # no relay drop
+        self.run_to(3590, 5000, 10)
+        self.assertEqual(self.raises(), [0])
+        self.assertEqual(self.app._stage(T0 + 5000), ("on", T0 + 100))
+        self.assertEqual(kv(self.app)["s2"]["cap"], T0 + 100)
+
+    def test_reload_mid_disagreement_keeps_the_cap(self):
+        self.capped()
+        self.disagree()
+        self.run_to(3500, 3560, 10)
+        self.ha.now = T0 + 3570
+        self.app = self.reload()
+        self.run_to(3570, 3580, 10)
+        self.ha.now = T0 + 3590
+        self.ha.set(P1, "on")
+        self.run_to(3590, 5000, 10)
+        self.assertEqual(self.raises(), [0])
+        self.assertEqual(self.app._stage(T0 + 5000), ("on", T0 + 100))
+
+    def test_ha_last_changed_cannot_release_while_relays_on(self):
+        """Reload long after a pump went off: HA's last_changed proves a
+        long pump-off run, but HBX says stage 2 is still called."""
+        self.capped()
+        self.disagree()
+        self.run_to(3500, 3540, 10)
+        self.ha.now = T0 + 5000
+        self.app = self.reload()
+        self.assertEqual(self.app._stage(T0 + 5000), ("on", T0 + 100))
+        self.ha.now = T0 + 5030
+        self.ha.set(P1, "on")
+        self.run_to(5030, 6000, 10)
+        self.assertEqual(self.raises(), [0])
+
+    def test_one_relay_dropping_keeps_the_relay_bound(self):
+        """Relays called at 400 (start 340), pumps at 450: the earlier
+        relay bound stays when one relay drops with the pumps still on."""
+        self.tick(0)
+        self.ha.now = T0 + 400
+        self.ha.set(R1, "on")
+        self.ha.set(R2, "on")
+        self.pumps(450)
+        self.run_to(450, 1000, 10)
+        self.assertEqual(self.app._stage(T0 + 1000), ("on", T0 + 340))
+        self.ha.now = T0 + 1000
+        self.ha.set(R1, "off")
+        self.run_to(1000, 3300, 10)
+        self.assertEqual(self.app._stage(T0 + 3300), ("on", T0 + 340))
+        # capped restore 2370 s after the relay bound, not the pumps
+        self.assertEqual(self.ha.write_times(27.8)[0], 340 + 2370)
+        self.assertEqual(self.raises(), [0])
+
+    def test_release_needs_both_sources_off(self):
+        self.capped()
+        self.disagree()
+        self.ha.set(P2, "off")                 # pumps both off at 3500
+        self.run_to(3500, 3700, 10)
+        self.assertEqual(kv(self.app)["s2"]["cap"], T0 + 100)
+        self.assertEqual(self.raises(), [0])
+        self.ha.now = T0 + 3700
+        self.ha.set(R1, "off")
+        self.ha.set(R2, "off")
+        self.run_to(3700, 3750, 10)            # relays off < 60 s
+        self.assertEqual(kv(self.app)["s2"]["cap"], T0 + 100)
+        self.run_to(3760, 3800, 10)
+        self.assertIsNone(kv(self.app)["s2"]["cap"])
+        self.assertEqual(self.app._stage(T0 + 3800), ("off", None))
+
+    def test_stale_hbx_is_a_gap_in_the_relay_off_watch(self):
+        self.capped()
+        self.pumps(3500, on=False)
+        self.run_to(3500, 3540, 10)
+        self.ha.stall = T0 + 3540              # snapshot stops updating
+        self.assertIsNone(self.app._stage(T0 + 3700))
+        self.ha.stall = None
+        self.run_to(3700, 3740, 10)            # relays watched 40 s again
+        self.assertEqual(kv(self.app)["s2"]["cap"], T0 + 100)
+        self.run_to(3750, 3800, 10)
+        self.assertIsNone(kv(self.app)["s2"]["cap"])
+
+    def test_cached_relay_on_is_never_a_fresh_budget(self):
+        """App starts with the relays already on and the pumps long off:
+        no observed off->on, no cap -> no start."""
+        self.ha.set(R1, "on")
+        self.ha.set(R2, "on")
+        self.ha.now = T0 + 100
+        app = self.reload()
+        self.assertIsNone(app._stage(T0 + 100))
 
 
 class AcquisitionTimeTests(Base):
@@ -940,7 +1072,7 @@ class RestoreSafetyTests(Base):
         """Reads normal (optimistic) but keeps being re-sent: alert after
         settle + alert + hold."""
         self.tick(0)
-        self.app._tb["raise"] = [35.0, T0 + 10 ** 6]   # confirmation can't
+        self.ha.stamp = False                  # confirmation can't happen
         self.ha.set(AWAY, "off")
         self.run_to(30, 30 + 900 + 600 + 90)
         self.assertEqual(self.ha.svc("persistent_notification/create"), [])
@@ -1157,6 +1289,93 @@ class SettleSampleTimeTests(Base):
         self.assertIsNotNone(cleared)
         self.assertGreaterEqual(self.ha.poll_ts() - T0, 960 + 900)
         self.assertEqual(self.ha.mm, {"min": "27.8", "max": "27.8"})
+
+
+class OneClockSettleTests(Base):
+    """Settle is judged on the integration's (HA's) clock only: the
+    snapshot's data_acquired_at against its own target_written_at stamp.
+    A skewed HA clock must not shift the confirmation."""
+
+    def _late_raise(self, skew):
+        self.ha.skew = skew
+        self.ha.snapshot, self.ha.poll = True, 60    # real cadence
+        self.ha.delay = None
+        self.tick(0)                           # raise in flight
+        self.ha.delay = 0
+        self.ha.set(AWAY, "off")
+        self.tick(30)                          # restore
+        self.ha.pending.append((T0 + 890, 0, TARGET, 35.0))
+        cleared = None
+        for t in range(60, 4000, 30):
+            self.tick(t)
+            if not kv(self.app)["owe"]:
+                cleared = t
+                break
+        self.assertIsNotNone(cleared)
+        # app clock: the clearing sample was acquired settle after the
+        # last (re-)sent write, whatever HA's clock says
+        last = self.ha.write_times(27.8)[-1]
+        self.assertGreater(last, 890)
+        self.assertGreaterEqual(self.ha.poll_ts() - T0, last + 900)
+        self.assertEqual(self.ha.mm, {"min": "27.8", "max": "27.8"})
+        self.assertEqual(self.target(), 27.8)
+
+    def test_ha_clock_ahead_does_not_clear_early(self):
+        self._late_raise(+60)
+
+    def test_ha_clock_ahead_30s_also_waits(self):
+        self._late_raise(+30)
+
+    def test_ha_clock_behind_still_clears(self):
+        self._late_raise(-60)
+
+    def test_unstamped_write_never_clears_and_is_resent(self):
+        self.ha.snapshot = True
+        self.tick(0)
+        self.ha.stamp = False
+        self.ha.set(AWAY, "off")
+        self.run_to(30, 3000)
+        self.assertTrue(kv(self.app)["owe"])
+        self.assertFalse(kv(self.app)["quiesced"]) \
+            if "quiesced" in kv(self.app) else None
+        self.assertGreaterEqual(len(self.ha.write_times(27.8)), 3)
+        self.ha.stamp = True                   # stamping works again
+        cleared = None
+        for t in range(3030, 6000, 30):
+            self.tick(t)
+            if not kv(self.app)["owe"]:
+                cleared = t
+                break
+        self.assertIsNotNone(cleared)
+
+    def test_ha_restart_resets_counter_then_resend_confirms(self):
+        self.ha.snapshot = True
+        self.tick(0)
+        self.ha.set(AWAY, "off")
+        self.tick(30)                          # restore stamped seq 2
+        self.ha.wseq, self.ha.wat = 0, None    # HA restarted
+        self.run_to(60, 300)
+        self.assertTrue(kv(self.app)["owe"])
+        cleared = None
+        for t in range(330, 3000, 30):
+            self.tick(t)
+            if not kv(self.app)["owe"]:
+                cleared = t
+                break
+        self.assertIsNotNone(cleared)
+        self.assertEqual(self.ha.write_times(27.8)[:2], [30, 330])
+        self.assertGreaterEqual(self.ha.poll_ts() - T0, 330 + 900)
+
+    def test_stale_stamp_from_before_our_write_does_not_confirm(self):
+        """The stamp/counter didn't move for our restore (e.g. the write
+        never reached the integration): an old stamp can't settle it."""
+        self.ha.snapshot = True
+        self.tick(0)                           # raise stamped seq 1
+        self.ha.stamp = False
+        self.ha.set(AWAY, "off")
+        self.tick(30)                          # restore not stamped
+        self.run_to(60, 1200)
+        self.assertTrue(kv(self.app)["owe"])
 
 
 class ProtectiveRestoreTests(Base):

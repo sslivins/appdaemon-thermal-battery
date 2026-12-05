@@ -64,7 +64,10 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
     `hass_hbxcontrols` >= 2.7.0, which puts one poll's unmodified values
     on the target entity: `polled_target`, `hot_tank_min_temp`,
     `hot_tank_max_temp`, and `data_acquired_at` - when that poll's device
-    request started, so never later than the cloud read them. A value
+    request started, so never later than the cloud read them - plus
+    `target_written_at` / `target_write_seq`: when the integration last
+    dispatched a target/MIN/MAX write, and a counter of those writes
+    (both on HA's clock; the counter restarts with HA). A value
     counts as read back only when all three show it in a current snapshot
     (`data_acquired_at` no older than 2 x `hbx_poll_s`). Boost needs
     all three readable and finite, and the backup entity explicitly `off`
@@ -101,10 +104,20 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
       it has. The tracking is persisted (kv `tank_boost.s2`).
     - The HBX relays (`stage_relays`) cross-check it and can only move
       the start earlier: both on -> start = min(pump start, second relay's
-      `last_changed` - one poll). Relays on while the pumps aren't keep
-      the start in force when the disagreement began (relays alone count
-      only after a confirmed pumps-off); over `stage_mismatch_s` (120) of
-      it, or relays unreadable -> no boost.
+      `last_changed` - one poll). A cached relay 'on' is never a start of
+      its own: only after the app saw the relays go from off to on in
+      current snapshots. Relays on while the pumps aren't for over
+      `stage_mismatch_s` (120), relays unreadable, or an HBX snapshot that
+      isn't current -> no boost.
+    - *Episode cap.* The earliest start found for a stage-2 episode
+      (`cap`, persisted in `tank_boost.s2`) holds through disagreements,
+      blips and reloads - each answer can only move it earlier. It is
+      released only when the episode is seen to end on both sources:
+      the pumps confirmed off (above) AND the HBX relays, in current
+      snapshots, not both on continuously for `stage_off_confirm_s`. A
+      stale HBX snapshot is a gap that restarts the relay watch; so does
+      an app restart. HA's `last_changed` can date a pump-off run at
+      startup, but can't release the cap while the relays say on.
     - Budget: stage on, `start - delay + lag - now`; off, `lag - delay`.
       Boost ends while more than `restore_margin_min` (15) + one tick is
       left, and doesn't start inside that. No boost (and a running one is
@@ -128,10 +141,15 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
     raise still in flight may land later). The HBX integration shows a
     written value at once and for max(2 x scan interval, 120 s), then the
     controller's own value, so the debt clears only when a poll *taken*
-    `restore_settle_min` (15) after the last write of either kind (its
-    `data_acquired_at`, not when it was published or when the app looks)
-    shows target, MIN and MAX at
-    normal; a non-normal read re-sends every 5 min. A debt from a raise
+    `restore_settle_min` (15) after the integration dispatched the last
+    write shows target, MIN and MAX at normal. Both times are the
+    integration's (`data_acquired_at` >= `target_written_at` + settle,
+    HA's clock): no comparison between the AppDaemon and HA clocks. The
+    app notes `target_write_seq` just before each write and trusts
+    `target_written_at` only once the counter has moved past that; a
+    missing, unparsable or unmoved stamp (e.g. HA restarted) never
+    confirms, and the restore is re-sent every 5 min, which stamps it
+    again. A non-normal read re-sends every 5 min. A debt from a raise
     of ours (`verify: pair`) can only be cleared that way: if the
     integration is rolled back to one without MIN/MAX, the app keeps
     re-sending and alerts, and an operator has to hand it off (runbook).

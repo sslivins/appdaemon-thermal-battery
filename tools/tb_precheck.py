@@ -89,6 +89,18 @@ def main():
         v = num(ta.get(k))
         if v is None or abs(v - NORMAL) >= 0.25:
             stop.append("%s not %.1f (needs hass_hbxcontrols >= 2.7.0)" % (k, NORMAL))
+    # write stamp (hass_hbxcontrols >= 2.7.0): the counter must be there;
+    # the time may be null if nothing was written since HA started
+    seq = ta.get("target_write_seq")
+    if "target_write_seq" not in ta or isinstance(seq, bool) \
+            or not isinstance(seq, int) or seq < 0:
+        stop.append("target_write_seq missing/invalid (%r)" % (seq,))
+    if "target_written_at" not in ta or (
+            ta.get("target_written_at") is not None
+            and iso_ts(ta.get("target_written_at")) is None):
+        stop.append("target_written_at missing/unparsable (%r)"
+                    % (ta.get("target_written_at"),))
+    print("write stamp", ta.get("target_written_at"), "| seq", seq)
     acq = iso_ts(ta.get("data_acquired_at"))
     if acq is None or not -60 <= t - acq <= 120:
         stop.append("HBX snapshot not current (data_acquired_at %s)"

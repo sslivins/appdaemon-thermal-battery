@@ -572,6 +572,89 @@ class StaleStartTests(unittest.TestCase):
                          ["persistent_notification/create"])
         self.app._push.assert_not_called()
 
+    def test_restore_confirm_counts_from_the_dispatch_not_the_save(self):
+        self.start_after_stall()
+        self.supervise(1292.0, sp=22.0)
+        save, stalled = self.app._kv_set, []
+
+        def slow_save(k, v):
+            save(k, v)
+            if not stalled:
+                stalled.append(1)
+                self.clock[0] += 65.0    # the journal save stalls
+        self.app._kv_set = slow_save
+        self.app._end_session("main_floor", "window end", restore=True)
+        self.step(self.clock[0] + 1.0, sp=12.0)  # 1 s after the dispatch
+        self.assertIsNotNone(self.zs["restore"])
+        self.step(self.clock[0] + 60.0)
+        self.assertIsNone(self.zs["restore"])
+
+    def test_stale_away_orphan_reset_writes_nothing_in_preheat(self):
+        self.app._alert = Mock()
+        self.start_after_stall()
+        self.step(1292.0, sp=22.0)
+        self.zs["session"] = None
+        self.step(1300.0)
+        self.away = False                # preheat; the tick's view is stale
+        self.step(1601.0, away=True)
+        self.assertEqual(self.writes(), [22.0])
+        self.assertIsNone(self.zs["restore"])
+        self.assertNotIn("main_floor", self.kv["last_cmd"])
+
+    def test_terminate_in_preheat_writes_nothing(self):
+        self.app._mqtt = None
+        self.start_after_stall()
+        self.supervise(1292.0, sp=22.0)
+        self.away = False                # before the handoff tick ran
+        self.app._terminate()
+        self.assertEqual(self.writes(), [22.0])
+        self.assertIsNone(self.zs["session"])
+        self.assertIsNone(self.zs["restore"])
+        self.assertNotIn("main_floor", self.kv["last_cmd"])
+
+    def restart_with_restore_owed(self, sp):
+        self.app._alert = Mock()
+        self.kv["last_cmd"] = {"main_floor": {
+            "sp": 12.0, "at": 900.0, "owe": True, "last": 22.0}}
+        self.zs["restore"] = {"at": 900.0, "tries": 1, "force": False}
+        self.ha["main_floor"] = [sp, 950.0]
+        self.restart()
+        self.assertEqual(self.writes(), [])
+        self.assertIsNotNone(self.zs["restore"])
+        self.assertEqual(self.app._active_load(), 2)
+        self.app._alert.assert_not_called()
+
+    def test_restart_at_12_keeps_the_restore_and_its_load(self):
+        self.restart_with_restore_owed(12.0)
+        self.step(1000.0)                # the tick confirms it
+        self.assertIsNone(self.zs["restore"])
+        self.assertEqual(self.writes(), [])
+
+    def test_restart_unavailable_keeps_the_restore_and_its_load(self):
+        self.restart_with_restore_owed(None)
+        self.step(1000.0)                # the tick keeps retrying
+        self.assertIsNotNone(self.zs["restore"])
+        self.assertEqual(self.writes(), [12.0])
+
+    def test_confirmed_restore_watch_ends_at_its_deadline(self):
+        self.start_after_stall()
+        self.app._end_session("main_floor", "window end", restore=True)
+        self.step(1360.0)                # confirmed
+        self.ha["main_floor"] = [None, 1400.0]   # then unavailable
+        self.step(1290.0 + 1801)
+        self.assertFalse(self.kv["last_cmd"]["main_floor"]["owe"])
+
+    def test_backup_never_writes_over_a_person(self):
+        self.start_after_stall()
+        self.supervise(1292.0, sp=22.0)
+        self.at(1400.0, 21.5)            # a person, as the backup starts
+        self.app._supervise_zone(self.zone, self.zs,
+                                 self.app._climate(self.zone), True, True,
+                                 1400.0)
+        self.assertEqual(self.zs["stop_reason"], "manual override")
+        self.assertEqual(self.writes(), [22.0])
+        self.assertNotIn("main_floor", self.kv["last_cmd"])
+
     def test_callbacks_do_not_overlap(self):
         import threading
         import time as _time

@@ -50,17 +50,21 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
     with a fresh clock right before every `charge_setpoint` write
     (charge, retry or probe), after the journal is saved, so a tick that
     stalled across a switch to home/preheat or past the window doesn't
-    start a charge.
+    start a charge. Every other zone write (`away_setpoint` from a
+    restore, retry, orphan reset, backup or terminate) re-reads
+    occupancy too: if it isn't away, nothing is written and the zone's
+    debt and ownership are dropped.
   - *Restore journal.* Kv `last_cmd` records, per zone, the app's last
     setpoint write and whether a restore to `away_setpoint` is owed. It
     is saved before every `charge_setpoint` write (no save, no write).
     A restore is confirmed when the app reads `away_setpoint` at least
-    60 s after its own restore write (AppDaemon clock only). Until then
+    60 s after its restore write was dispatched (AppDaemon clock only). Until then
     it keeps its `load` slot and is re-sent every minute, also while
     the thermostat is unavailable; after 30 min it logs a warning but
-    keeps the slot. The debt itself is kept 30 min after the write while
-    the zone reads `away_setpoint`, so a late `charge_setpoint` that
-    lands afterwards gets an orphan reset. When occupancy leaves away,
+    keeps the slot. After a confirmed restore the debt is kept until 30
+    min after the write (whatever the zone reads then, unless it shows
+    `charge_setpoint` and is about to be reset), so a late
+    `charge_setpoint` that lands in that time gets an orphan reset. When occupancy leaves away,
     the app writes nothing and drops every debt and session: bdl_modes
     owns the thermostats.
   - *Start check.* The `override_grace_s` (120 s) grace counts from the
@@ -72,7 +76,9 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
     has passed (the session ends normally instead). Any setpoint other
     than `away_setpoint`/`charge_setpoint`, or `away_setpoint` after the
     thermostat showed `charge_setpoint`, is a manual override at once:
-    the session ends and the setpoint is left alone.
+    the session ends and the setpoint is left alone. This is checked
+    before a backup ends the session, so the backup's restore never
+    overwrites a person's setpoint.
   - *Orphan reset.* A live zone (or a forced shadow probe's zone) that
     reads `charge_setpoint` with no
     session or restore running, where the journal says a restore is owed
@@ -84,8 +90,8 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
     is re-sent only if the zone reads exactly `charge_setpoint`. Any
     other value means someone changed it while the app was down: the
     debt is dropped with an alert (`changed:<zone>`) and nothing is
-    written. At `away_setpoint` or unavailable, the debt is kept and
-    nothing is written. A live zone at `charge_setpoint` with no
+    written. At `away_setpoint` or unavailable, nothing is written and a
+    pending restore keeps its load slot until the tick resolves it. A live zone at `charge_setpoint` with no
     journal entry only alerts (`orphan:<zone>`, pushed once per
     episode); it isn't provably the app's.
   - All callbacks that touch zones or the plan (tick, grade, predict,

@@ -879,22 +879,32 @@ class ThermalBattery(hass.Hass):
             if charge:
                 rollback()
                 return False
+        if not self._is_away():
+            # bdl_modes owns the thermostats now: no write, and no debt
+            # or claim on the zone (re-read here, the caller's view can
+            # be stale)
+            cmds.pop(name, None)
+            self._save_cmds()
+            self.log("%s: not away, %.1fC (%s) not sent" % (
+                z["climate"], temp, why))
+            return False
         if gate is not None and not gate():
             rollback()
             self._save_cmds()
             return False
+        cmds[name]["at"] = self._time()   # CONFIRM_S counts from dispatch
         self.call_service("climate/set_temperature", entity_id=z["climate"],
                           temperature=temp)
         self._event(name, "set_temperature", "%.1f (%s)" % (temp, why))
+        self._save_cmds()
         return True
 
     def _cmds(self):
         """zone -> our last setpoint write {sp, at, owe, force, seen,
         foreign, last}. `owe`: a restore to away_setpoint is owed (set by
-        a charge write; cleared once the zone has read away_setpoint for
-        LATE_WRITE_S after our write, or when a person or bdl_modes takes
-        the zone). `seen`: the zone read our value CONFIRM_S after the
-        write. `foreign`: the zone showed a setpoint that isn't ours.
+        a charge write; cleared LATE_WRITE_S after a confirmed restore
+        write, or when a person or bdl_modes takes the zone). `seen`: the
+        zone read our value CONFIRM_S after the write was dispatched. `foreign`: the zone showed a setpoint that isn't ours.
         `force`: a shadow-zone (probe) write. `last`: the last setpoint
         read."""
         if self._last_cmd is None:
@@ -914,11 +924,22 @@ class ThermalBattery(hass.Hass):
 
     def _track_cmd(self, name, c):
         lc = self._cmds().get(name)
-        v = c.get("setpoint")
-        if not lc or v is None:
+        if not lc:
             return
+        v = c.get("setpoint")
         old = dict(lc)
         age = self._time() - lc["at"]
+        if (lc.get("owe") and age >= LATE_WRITE_S and lc.get("seen")
+                and abs(lc["sp"] - self.away_setpoint) <= SP_TOL
+                and not (v is not None
+                         and abs(v - self.charge_setpoint) <= SP_TOL)):
+            # the watch after a confirmed restore ends at its deadline,
+            # whatever the zone reads (a 22 showing now is reset first)
+            lc["owe"] = False
+        if v is None:
+            if lc != old:
+                self._save_cmds()
+            return
         at_away = abs(v - self.away_setpoint) <= SP_TOL
         at_charge = abs(v - self.charge_setpoint) <= SP_TOL
         if abs(v - lc["sp"]) <= SP_TOL:
@@ -3058,10 +3079,6 @@ class ThermalBattery(hass.Hass):
             self._end_session(name, "home mode", restore=False)
             self._drop_cmd(name)
             return
-        if backup:
-            self._end_session(name, "backup running", restore=True,
-                              done=False)
-            return
         sess = zs["session"]
         sp = c["setpoint"]
         if sp is not None and abs(sp - self.charge_setpoint) <= SP_TOL:
@@ -3069,10 +3086,15 @@ class ThermalBattery(hass.Hass):
         elif sp is not None and (sess.get("confirmed")
                                  or abs(sp - self.away_setpoint) > SP_TOL):
             # a person: anything but charge_setpoint once HA showed it, or
-            # anything but the baseline before (a stale read is baseline)
+            # anything but the baseline before (a stale read is baseline).
+            # Checked before the backup, so it never writes over a person.
             self._invalidate(zs, "override during charge %.1f" % sp)
             self._end_session(name, "manual override", restore=False)
             self._drop_cmd(name)
+            return
+        if backup:
+            self._end_session(name, "backup running", restore=True,
+                              done=False)
             return
         # still baseline after the grace: our write never showed
         retry = (sp is not None and not sess.get("confirmed")
@@ -3107,9 +3129,8 @@ class ThermalBattery(hass.Hass):
         if not probe:
             zs["done"] = done
             zs["stop_reason"] = reason
-        if restore:
-            self._apply(z, self.away_setpoint, "%s end: %s" % (
-                "probe" if probe else "charge", reason), force=probe)
+        if restore and self._apply(z, self.away_setpoint, "%s end: %s" % (
+                "probe" if probe else "charge", reason), force=probe):
             zs["restore"] = {"at": self._time(), "tries": 1, "force": probe}
         if probe:
             fa = sess.get("front_at")
@@ -3190,7 +3211,9 @@ class ThermalBattery(hass.Hass):
                    self.away_setpoint))
         self._invalidate(zs, "orphaned charge setpoint")
         force = bool(lc.get("force"))
-        self._apply(z, self.away_setpoint, "orphan reset", force=force)
+        if not self._apply(z, self.away_setpoint, "orphan reset",
+                           force=force):
+            return   # no longer away: bdl_modes has it
         zs["restore"] = {"at": self._time(), "tries": 1, "force": force}
         self._event(name, "orphan_reset", msg)
         self._alert("orphan:" + name, msg)
@@ -3256,8 +3279,11 @@ class ThermalBattery(hass.Hass):
                                   r["tries"], "unavailable" if sp is None
                                   else "%.1fC" % sp))
         r.setdefault("since", r["at"])
-        self._apply(z, self.away_setpoint, "restore retry",
-                    force=r.get("force", False))
+        if not self._apply(z, self.away_setpoint, "restore retry",
+                           force=r.get("force", False)):
+            zs["restore"] = None   # no longer away: debt dropped
+            self._set_problem("restore:" + name, False)
+            return
         r["at"] = t
         r["tries"] += 1
 
@@ -3265,8 +3291,8 @@ class ThermalBattery(hass.Hass):
         """After a crash or reload: end leftover sessions (sessions and
         restores from before the journal are adopted into it). A restore
         owed on a zone that reads exactly our charge_setpoint is re-sent;
-        at away_setpoint or unavailable the debt is kept for the tick
-        (orphan reset); any other value was set while we were down: the
+        at away_setpoint or unavailable nothing is written and a pending
+        restore keeps its object and load slot for the tick; any other value was set while we were down: the
         debt is dropped, with an alert, and nothing is written. A live
         zone at charge_setpoint we have no record of isn't provably ours:
         alert only (pushed once per episode)."""
@@ -3290,24 +3316,29 @@ class ThermalBattery(hass.Hass):
                                        "owe": True,
                                        "force": bool(zs["restore"].get(
                                            "force")), "last": None})
-                zs["restore"] = None
             lc = cmds.get(name)
             sp = self._climate(z)["setpoint"]
             at_charge = (sp is not None
                          and abs(sp - self.charge_setpoint) <= SP_TOL)
             if lc and lc.get("owe") and not lc.get("foreign"):
                 if at_charge:
-                    self._apply(z, self.away_setpoint, "startup recovery",
-                                force=True)
-                    zs["restore"] = {"at": self._time(), "tries": 1,
-                                     "force": True}
+                    zs["restore"] = None
+                    if self._apply(z, self.away_setpoint,
+                                   "startup recovery", force=True):
+                        zs["restore"] = {"at": self._time(), "tries": 1,
+                                         "force": True}
                 elif sp is not None and abs(
                         sp - self.away_setpoint) > SP_TOL:
                     cmds.pop(name, None)
+                    zs["restore"] = None
                     self._alert("changed:" + name,
                                 "%s was set to %.1fC while the app was "
                                 "down; left alone." % (z["climate"], sp))
-            elif lc is None and self._is_live(name) and at_charge:
+                # at away_setpoint or unavailable: a pending restore keeps
+                # its object and load slot; the tick resolves it
+                continue
+            zs["restore"] = None
+            if lc is None and self._is_live(name) and at_charge:
                 seen = self._unowned()
                 self._alert("orphan:" + name,
                             "%s is at %.1fC with no charge running and no "

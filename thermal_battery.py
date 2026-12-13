@@ -879,31 +879,41 @@ class ThermalBattery(hass.Hass):
             if charge:
                 rollback()
                 return False
+        if gate is not None and not gate():
+            rollback()
+            self._save_cmds()
+            return False
+        # a person may have changed it since the caller's read: a charge
+        # write needs the baseline (or our own 22, for a retry); a restore
+        # only puts back our own charge_setpoint (or re-sends itself)
+        c = self._climate(z)
+        now_sp = c["setpoint"] if c["available"] else None
+        zs = (self.live or {}).get("zones", {}).get(name) or {}
+        sess = zs.get("session")
+        if charge:
+            ok = (abs(now_sp - self.away_setpoint) <= SP_TOL
+                  or (sess and abs(now_sp - sp) <= SP_TOL)
+                  if now_sp is not None else True)
+        else:
+            ok = (now_sp is None or abs(now_sp - sp) <= SP_TOL
+                  or abs(now_sp - self.charge_setpoint) <= SP_TOL)
+        if not ok:
+            cmds.pop(name, None)
+            self._save_cmds()
+            self.log("%s: reads %.1fC (not ours), %.1fC (%s) not sent"
+                     % (z["climate"], now_sp, temp, why))
+            if sess:
+                self._invalidate(zs, "override during charge %.1f" % now_sp)
+                self._end_session(name, "manual override", restore=False)
+            return False
         if not self._is_away():
-            # bdl_modes owns the thermostats now: no write, and no debt
-            # or claim on the zone (re-read here, the caller's view can
-            # be stale)
+            # last check before the dispatch. bdl_modes owns the
+            # thermostats now: no write, and no debt or claim on the zone
             cmds.pop(name, None)
             self._save_cmds()
             self.log("%s: not away, %.1fC (%s) not sent" % (
                 z["climate"], temp, why))
             return False
-        if gate is not None and not gate():
-            rollback()
-            self._save_cmds()
-            return False
-        if not charge:
-            # a person may have changed it since the caller's read: only
-            # put back our own charge_setpoint (or re-send away_setpoint)
-            c = self._climate(z)
-            now_sp = c["setpoint"] if c["available"] else None
-            if now_sp is not None and abs(now_sp - sp) > SP_TOL and abs(
-                    now_sp - self.charge_setpoint) > SP_TOL:
-                cmds.pop(name, None)
-                self._save_cmds()
-                self.log("%s: reads %.1fC (not ours), %.1fC (%s) not sent"
-                         % (z["climate"], now_sp, temp, why))
-                return False
         cmds[name]["at"] = self._time()   # CONFIRM_S counts from dispatch
         self.call_service("climate/set_temperature", entity_id=z["climate"],
                           temperature=temp)

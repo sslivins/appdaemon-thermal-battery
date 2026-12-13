@@ -53,9 +53,12 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
     start a charge. Every other zone write (`away_setpoint` from a
     restore, retry, orphan reset, backup or terminate) re-reads
     occupancy too: if it isn't away, nothing is written and the zone's
-    debt and ownership are dropped. It also re-reads the setpoint: if
-    the zone shows anything but `charge_setpoint` or `away_setpoint`
-    (a person), nothing is written and ownership is dropped.
+    debt and ownership are dropped. Before that (occupancy is the last
+    check) it re-reads the setpoint: a `charge_setpoint` write needs the
+    zone at `away_setpoint` (or at `charge_setpoint` for a retry), and
+    an `away_setpoint` write needs it at either. Anything else is a
+    person: nothing is written, ownership is dropped and a running
+    session ends as a manual override.
   - *Restore journal.* Kv `last_cmd` records, per zone, the app's last
     setpoint write and whether a restore to `away_setpoint` is owed. It
     is saved before every `charge_setpoint` write (no save, no write).

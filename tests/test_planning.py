@@ -701,6 +701,47 @@ class StaleStartTests(unittest.TestCase):
         self.assertIsNotNone(self.zs["restore"])
         self.assertEqual(self.writes(), [22.0, 12.0, 12.0])  # retried
 
+    def person_during_save(self, sp=21.5):
+        save, done = self.app._kv_set, []
+
+        def slow_save(k, v):
+            save(k, v)
+            if not done:
+                done.append(1)
+                self.ha["main_floor"] = [sp, self.clock[0]]
+        self.app._kv_set = slow_save
+
+    def test_charge_start_never_overwrites_a_person(self):
+        self.person_during_save()
+        self.clock[0] = 1290.0
+        self.app._maybe_start_sessions(True, False, 1290.0)
+        self.assertEqual(self.writes(), [])
+        self.assertIsNone(self.zs["session"])
+        self.assertNotIn("main_floor", self.kv["last_cmd"])
+
+    def test_charge_retry_never_overwrites_a_person(self):
+        self.start_after_stall()
+        self.person_during_save()
+        self.supervise(1420.0)           # retry due; 21.5 set during save
+        self.assertEqual(self.writes(), [22.0])
+        self.assertIsNone(self.zs["session"])
+        self.assertEqual(self.zs["stop_reason"], "manual override")
+        self.assertNotIn("main_floor", self.kv["last_cmd"])
+
+    def test_occupancy_is_the_last_check_before_dispatch(self):
+        self.start_after_stall()
+        self.supervise(1292.0, sp=22.0)
+        read = self.app._climate
+
+        def slow_read(z):
+            self.away = False            # preheat during the HA read
+            return read(z)
+        self.app._climate = slow_read
+        self.app._end_session("main_floor", "window end", restore=True)
+        self.assertEqual(self.writes(), [22.0])
+        self.assertIsNone(self.zs["restore"])
+        self.assertNotIn("main_floor", self.kv["last_cmd"])
+
     def test_callbacks_do_not_overlap(self):
         import threading
         import time as _time

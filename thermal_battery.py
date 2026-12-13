@@ -894,10 +894,11 @@ class ThermalBattery(hass.Hass):
             ok = (now_sp is None or abs(now_sp - sp) <= SP_TOL
                   or abs(now_sp - self.charge_setpoint) <= SP_TOL)
         if not ok:
-            if charge and not sess:
-                rollback()   # a fresh start: keep any earlier debt as it was
+            if (charge and not sess
+                    and abs(now_sp - self.charge_setpoint) <= SP_TOL):
+                rollback()   # maybe our late 22: keep earlier debt as is
             else:
-                cmds.pop(name, None)
+                cmds.pop(name, None)   # a person's value: theirs now
             self._save_cmds()
             self.log("%s: reads %.1fC (not ours), %.1fC (%s) not sent"
                      % (z["climate"], now_sp, temp, why))
@@ -905,17 +906,18 @@ class ThermalBattery(hass.Hass):
                 self._invalidate(zs, "override during charge %.1f" % now_sp)
                 self._end_session(name, "manual override", restore=False)
             return False
-        if gate is not None and not gate():   # limits at a fresh time
-            rollback()
-            self._save_cmds()
-            return False
         if not self._is_away():
-            # last check before the dispatch. bdl_modes owns the
-            # thermostats now: no write, and no debt or claim on the zone
+            # bdl_modes owns the thermostats now: no write, and no debt
+            # or claim on the zone
             cmds.pop(name, None)
             self._save_cmds()
             self.log("%s: not away, %.1fC (%s) not sent" % (
                 z["climate"], temp, why))
+            return False
+        if gate is not None and not gate():
+            # limits at a fresh time, last: local, no I/O before dispatch
+            rollback()
+            self._save_cmds()
             return False
         cmds[name]["at"] = self._time()   # CONFIRM_S counts from dispatch
         self.call_service("climate/set_temperature", entity_id=z["climate"],

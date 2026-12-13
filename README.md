@@ -48,18 +48,21 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
   window ends.
   - *Occupancy.* Every `charge_setpoint` write (charge, retry or
     probe) checks, in order after the journal save: the zone's setpoint,
-    the window/probe limits at a fresh clock, then occupancy, so a tick that
+    occupancy, then the window/probe limits at a fresh clock (local, no
+    I/O, so nothing slow sits between it and the dispatch), so a tick that
     stalled across a switch to home/preheat or past the window doesn't
     start a charge. Every other zone write (`away_setpoint` from a
     restore, retry, orphan reset, backup or terminate) re-reads
     occupancy too: if it isn't away, nothing is written and the zone's
-    debt and ownership are dropped. Before that (occupancy is the last
-    check) it re-reads the setpoint: a `charge_setpoint` write needs the
+    debt and ownership are dropped. Before that it re-reads the
+    setpoint: a `charge_setpoint` write needs the
     zone at `away_setpoint` (or at `charge_setpoint` for a retry), and
     an `away_setpoint` write needs it at either. Anything else is a
     person: nothing is written, ownership is dropped and a running
-    session ends as a manual override (a skipped fresh start only rolls
-    back its own journal entry, so earlier debt stays).
+    session ends as a manual override. A fresh start skipped because the
+    zone reads `charge_setpoint` (maybe our own late write) only rolls
+    back its own journal entry, so earlier debt stays for the orphan
+    reset.
   - *Restore journal.* Kv `last_cmd` records, per zone, the app's last
     setpoint write and whether a restore to `away_setpoint` is owed. It
     is saved before every `charge_setpoint` write (no save, no write).

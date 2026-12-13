@@ -770,6 +770,33 @@ class StaleStartTests(unittest.TestCase):
         self.app._supervise(self.zone, self.zs, c, True, False, 1420.0)
         self.assertEqual(self.writes(), [22.0])
 
+    def test_skipped_start_at_a_persons_value_drops_earlier_debt(self):
+        self.app._alert = Mock()
+        self.kv["last_cmd"] = {"main_floor": {
+            "sp": 12.0, "at": 900.0, "owe": True, "seen": True,
+            "force": False, "last": 12.0}}
+        self.person_during_save(21.5)
+        self.clock[0] = 1290.0
+        self.app._maybe_start_sessions(True, False, 1290.0)
+        self.assertNotIn("main_floor", self.kv["last_cmd"])
+        self.step(1300.0, sp=22.0)       # the person then picks 22
+        for t in (1700.0, 3000.0):
+            self.step(t)
+        self.assertEqual(self.writes(), [])
+
+    def test_deadline_is_checked_after_the_occupancy_read(self):
+        self.start_after_stall()
+        self.app.live["window_end"] = 1500.0
+        self.at(1420.0)
+        c = self.app._climate(self.zone)
+
+        def slow_away():
+            self.clock[0] = 1600.0       # the read ran past window end
+            return True
+        self.app._is_away = slow_away
+        self.app._supervise(self.zone, self.zs, c, True, False, 1420.0)
+        self.assertEqual(self.writes(), [22.0])
+
     def test_callbacks_do_not_overlap(self):
         import threading
         import time as _time

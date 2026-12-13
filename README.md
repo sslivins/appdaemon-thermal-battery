@@ -46,6 +46,20 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
   `away_setpoint` once its budget is delivered, it hits `max_run_min`
   (optional per zone; defaults to the window length), or the
   window ends.
+  - *Start check.* The `override_grace_s` (120 s) grace counts from the
+    write itself, not the tick's start (a slow tick, e.g. during the
+    daily slab refit, can start minutes earlier). If the thermostat still
+    reads `away_setpoint` after the grace, the write never landed: it is
+    re-sent, and after 3 writes the session ends (restored) with an
+    alert. Any other setpoint after the grace is a manual override: the
+    session ends and the setpoint is left alone.
+  - *Orphan reset.* A live zone that reads `charge_setpoint` with no
+    session or restore running, where that is the app's own last write
+    and nobody has changed the setpoint since, is put back to
+    `away_setpoint` after `orphan_reset_min` (5) and alerts
+    (`orphan_reset` event). Only in away mode; a person's setpoint
+    (anything else, or 22 after they changed it) is never touched.
+  - A tick that takes longer than `tick_s` logs a `slow tick` warning.
 - **Tank boost** (`tank_boost`). The radiant supply is the buffer tank, so
   a hotter tank charges faster at a lower COP (about 10% at 35 °C vs 28 °C).
   While a live zone charges and the window-open slab decision said it was
@@ -426,6 +440,9 @@ These conditions raise an HA persistent notification, set
 - stale or unavailable sensors
 - an unavailable thermostat
 - a failed setpoint restore
+- a charge or probe whose setpoint write never showed (sent at once, no auto-clear)
+- a zone left at `charge_setpoint` with no charge running, reset to
+  `away_setpoint` (sent at once, no auto-clear)
 - a failed plan
 - a crashed tick
 

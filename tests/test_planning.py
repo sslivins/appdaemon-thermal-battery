@@ -208,5 +208,136 @@ class ChargeSafetyTests(unittest.TestCase):
         app._make_plan.assert_not_called()
 
 
+class StaleStartTests(unittest.TestCase):
+    """2026-12-12: a tick stalled ~3 min behind the slab refit, so the
+    charge start was stamped with the tick's stale start time; the next
+    (queued) tick read HA still at 12 a few ms after the 22 write, called
+    it a manual override, and left main_floor at 22 all night."""
+
+    def setUp(self):
+        app = self.app = ThermalBattery()
+        self.clock = [1000.0]
+        app._time = lambda: self.clock[0]
+        app.dry_run = True
+        app.live_zones = {"main_floor"}
+        app.charge_setpoint, app.away_setpoint = 22.0, 12.0
+        app.override_grace_s, app.orphan_reset_s = 120.0, 300.0
+        app.max_load, app.min_session_min, app.min_charge = 3, 30, 20
+        app.backup_cooldown_min, app._backup_clear_since = 20, -10 ** 6
+        app.notify_services = []
+        for attr in ("call_service", "_event", "log", "_push", "_kv_set"):
+            setattr(app, attr, Mock())
+        app._kv_get = Mock(return_value=None)
+        app._any_live = lambda: True
+        app._in_window = lambda *a: True
+        self.zone = {"name": "main_floor", "climate": "climate.main_floor",
+                     "load": 2, "max_run_min": 480}
+        self.other = {"name": "ski_room", "climate": "climate.ski_room",
+                      "load": 1, "max_run_min": 480}
+        app.zones = [self.zone]
+        app.zmap = {z["name"]: z for z in (self.zone, self.other)}
+        self.zs = {"budget": 2700, "delivered": 0.0, "unplanned": 0.0,
+                   "run_min": 0.0, "session": None, "done": False,
+                   "call_start": None, "invalid": [], "restore": None,
+                   "stop_reason": None}
+        app.live = {"plan_hdh": 500, "window_end": 10 ** 9,
+                    "zones": {"main_floor": self.zs,
+                              "ski_room": dict(self.zs)}}
+        self.sp = 12.0
+        app._climate = lambda z: {"setpoint": self.sp}
+
+    def writes(self):
+        return [kw["temperature"] for args, kw
+                in self.app.call_service.call_args_list
+                if args[0] == "climate/set_temperature"]
+
+    def supervise(self, t, sp, away=True):
+        self.clock[0], self.sp = t, sp
+        if self.zs["session"]:
+            self.app._supervise(self.zone, self.zs, {"setpoint": sp},
+                                away, False, t)
+
+    def start_after_stall(self):
+        # tick started at 1000; the slab work kept it busy until 1290
+        self.clock[0] = 1290.0
+        self.app._maybe_start_sessions(True, False, 1000.0)
+        self.assertEqual(self.writes(), [22.0])
+        self.assertEqual(self.zs["session"]["set_at"], 1290.0)
+
+    def test_stale_tick_start_is_not_a_manual_override(self):
+        self.start_after_stall()
+        self.supervise(1290.04, 12.0)   # queued tick, HA not updated yet
+        self.supervise(1320.0, 12.0)
+        self.supervise(1322.0, 22.0)
+        self.supervise(1600.0, 22.0)
+        self.assertIsNotNone(self.zs["session"])
+        self.assertTrue(self.zs["session"]["confirmed"])
+        self.assertEqual(self.writes(), [22.0])
+        self.assertNotIn("override during charge 12.0", self.zs["invalid"])
+
+    def test_write_that_never_shows_is_resent_then_restored(self):
+        self.start_after_stall()
+        self.app._alert = Mock()
+        self.supervise(1420.0, 12.0)    # past grace: resend
+        self.assertEqual(self.writes(), [22.0, 22.0])
+        self.supervise(1500.0, 12.0)    # within the new grace
+        self.assertEqual(self.writes(), [22.0, 22.0])
+        self.supervise(1545.0, 12.0)
+        self.assertEqual(self.writes(), [22.0, 22.0, 22.0])
+        self.supervise(1670.0, 12.0)    # third write never showed: give up
+        self.assertIsNone(self.zs["session"])
+        self.assertEqual(self.writes()[-1], 12.0)
+        self.assertIsNotNone(self.zs["restore"])
+        self.app._alert.assert_called_once()
+
+    def test_genuine_override_after_confirmation_is_left_alone(self):
+        self.start_after_stall()
+        self.supervise(1295.0, 22.0)
+        self.app._track_cmd("main_floor", 22.0)
+        self.supervise(1500.0, 21.5)    # Stefan turns it down
+        self.assertIsNone(self.zs["session"])
+        self.assertEqual(self.zs["stop_reason"], "manual override")
+        self.assertEqual(self.writes(), [22.0])
+        self.app._track_cmd("main_floor", 21.5)
+        self.app._track_cmd("main_floor", 22.0)   # ...then back up to 22
+        for t in (1600.0, 2000.0, 3000.0):
+            self.clock[0] = t
+            self.app._reset_orphan(self.zone, self.zs, {"setpoint": 22.0},
+                                   True)
+        self.assertEqual(self.writes(), [22.0])
+
+    def orphan(self, t, sp=22.0, away=True, zone=None):
+        self.clock[0] = t
+        z = zone or self.zone
+        self.app._reset_orphan(z, self.app.live["zones"][z["name"]],
+                               {"setpoint": sp}, away)
+
+    def test_orphaned_charge_setpoint_is_reset(self):
+        self.app._alert = Mock()
+        self.app._apply(self.zone, 22.0, "charge start")
+        self.app._track_cmd("main_floor", 22.0)
+        self.orphan(1060.0)
+        self.orphan(1300.0)
+        self.assertEqual(self.writes(), [22.0])
+        self.orphan(1361.0)
+        self.assertEqual(self.writes(), [22.0, 12.0])
+        self.assertIsNotNone(self.zs["restore"])
+        self.app._alert.assert_called_once()
+
+    def test_orphan_reset_leaves_people_home_mode_and_shadow_zones(self):
+        self.app._apply(self.zone, 22.0, "charge start")
+        self.orphan(5000.0, away=False)
+        self.orphan(9000.0, away=False)       # bdl_modes owns home/preheat
+        self.orphan(9100.0, sp=21.5)          # a person's setpoint
+        self.orphan(9500.0, sp=21.5)
+        self.app._apply(self.other, 22.0, "probe", force=True)
+        self.orphan(9600.0, zone=self.other)  # not a live zone
+        self.orphan(9999.0, zone=self.other)
+        self.app._apply(self.zone, 12.0, "charge end")
+        self.orphan(10000.0)                  # 22 that we didn't write
+        self.orphan(11000.0)
+        self.assertEqual(self.writes(), [22.0, 22.0, 12.0])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -57,6 +57,7 @@ except ImportError:  # pragma: no cover
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 SP_TOL = 0.3  # setpoint comparison tolerance (C)
+START_TRIES = 3  # charge/probe setpoint writes before giving up on a start
 TANK_TOL = 0.25  # tank target read-back tolerance (C)
 TANK_RETRY_S = 300  # re-send an unconfirmed tank target write after this
 LAG_UNITS = ("min",)  # backup lag units we understand (HBX reports min)
@@ -144,6 +145,7 @@ class ThermalBattery(hass.Hass):
     _reconcile_pending = False  # unowned-boost check not done yet
     _ha_down = False        # AppDaemon's HA link is down (plugin_stopped)
     _mm_since = None        # HBX relays on while the pumps aren't, since
+    _last_cmd = None        # zone -> our last setpoint write (kv last_cmd)
 
     # ================================================================ setup ==
     def initialize(self):
@@ -254,6 +256,9 @@ class ThermalBattery(hass.Hass):
         # restore, or isn't confirmed this long after settle.
         self.restore_alert_s = float(tb.get("restore_alert_min", 10)) * 60
         self.override_grace_s = float(a.get("override_grace_s", 120))
+        # A live zone left at charge_setpoint by our own write, with no
+        # session or restore running, is put back after this long.
+        self.orphan_reset_s = float(a.get("orphan_reset_min", 5)) * 60
 
         self.learn_alpha = float(a.get("learn_alpha", 0.3))
         self.max_step_frac = float(a.get("max_step_frac", 0.25))
@@ -825,6 +830,34 @@ class ThermalBattery(hass.Hass):
         self.call_service("climate/set_temperature", entity_id=z["climate"],
                           temperature=temp)
         self._event(z["name"], "set_temperature", "%.1f (%s)" % (temp, why))
+        cmds = self._cmds()
+        cmds[z["name"]] = {"sp": round(float(temp), 1), "at": self._time()}
+        try:
+            self._kv_set("last_cmd", cmds)
+        except Exception as exc:  # noqa: BLE001
+            self.log("last_cmd save failed: %s" % exc, level="WARNING")
+
+    def _cmds(self):
+        """zone -> our last setpoint write {sp, at, seen, foreign}: `seen`
+        once HA showed it, `foreign` once HA showed something else after
+        that (a person or another app took the zone over)."""
+        if self._last_cmd is None:
+            self._last_cmd = self._kv_get("last_cmd") or {}
+        return self._last_cmd
+
+    def _track_cmd(self, name, sp):
+        lc = self._cmds().get(name)
+        if not lc or sp is None:
+            return
+        if abs(sp - lc["sp"]) <= SP_TOL:
+            flag = "seen"
+        elif lc.get("seen"):
+            flag = "foreign"
+        else:
+            return
+        if not lc.get(flag):
+            lc[flag] = True
+            self._kv_set("last_cmd", self._last_cmd)
 
     # ============================================================= weather ==
     def _refresh_weather(self, kwargs):
@@ -1745,6 +1778,7 @@ class ThermalBattery(hass.Hass):
 
     # ================================================================ tick ==
     def _tick(self, kwargs):
+        t0 = time.time()
         try:
             self._tick_inner()
         except Exception as exc:  # noqa: BLE001
@@ -1753,6 +1787,10 @@ class ThermalBattery(hass.Hass):
                               % exc)
         else:
             self._set_problem("tick", False)
+        took = time.time() - t0
+        if took > self.tick_s:
+            self.log("slow tick: %.1fs (tick_s %d)" % (took, self.tick_s),
+                     level="WARNING")
 
     def _tick_inner(self):
         live = self.live
@@ -1866,10 +1904,13 @@ class ThermalBattery(hass.Hass):
                 self._invalidate(zs, "manual setpoint %.1f" % c["setpoint"])
 
             # --- session supervision ------------------------------------
+            self._track_cmd(name, c["setpoint"])
             if zs["session"]:
                 self._supervise(z, zs, c, away, backup, now)
             elif zs["restore"]:
                 self._verify_restore(z, zs, c, now)
+            else:
+                self._reset_orphan(z, zs, c, away)
 
             if do_sample:
                 samples.append((int(now), name, c["air"], self._floor(z),
@@ -2012,6 +2053,9 @@ class ThermalBattery(hass.Hass):
             zs["probed"] = True
             zs["session"] = {"start": now, "set_at": now, "probe": True}
             self._apply(z, self.charge_setpoint, "probe", force=True)
+            # the write's own time: `now` is the tick's start, which a slow
+            # tick leaves minutes behind (override grace counts from here)
+            zs["session"]["set_at"] = self._time()
             self._event(name, "probe_start", "until hot front (max %.0f min)"
                         % self.probe_max_min)
             active += add
@@ -2092,6 +2136,7 @@ class ThermalBattery(hass.Hass):
             zs["session"] = {"start": now, "set_at": now}
             self._apply(z, self.charge_setpoint, "charge start, need %.0f"
                         % remaining)
+            zs["session"]["set_at"] = self._time()  # see _maybe_start_probes
             self._event(z["name"], "session_start",
                         "budget=%.0f target=%.0f remaining=%.0f (%s)"
                         % (zs["budget"] or 0, self._target(zs), remaining,
@@ -2893,13 +2938,20 @@ class ThermalBattery(hass.Hass):
             self._end_session(name, "backup running", restore=True,
                               done=False)
             return
-        if (c["setpoint"] is not None
-                and now - zs["session"]["set_at"] > self.override_grace_s
-                and abs(c["setpoint"] - self.charge_setpoint) > SP_TOL):
-            self._invalidate(zs, "override during charge %.1f" % c["setpoint"])
+        sess = zs["session"]
+        sp = c["setpoint"]
+        if sp is not None and abs(sp - self.charge_setpoint) <= SP_TOL:
+            sess["confirmed"] = True
+        elif (sp is not None
+              and self._time() - sess["set_at"] > self.override_grace_s):
+            if (not sess.get("confirmed")
+                    and abs(sp - self.away_setpoint) <= SP_TOL):
+                # HA never showed our write: still baseline, not a person
+                self._retry_start(z, zs, sp)
+                return
+            self._invalidate(zs, "override during charge %.1f" % sp)
             self._end_session(name, "manual override", restore=False)
             return
-        sess = zs["session"]
         if sess.get("probe"):
             fa = sess.get("front_at")
             if fa and now - fa >= self.probe_after_front_min * 60:
@@ -2943,6 +2995,78 @@ class ThermalBattery(hass.Hass):
         self._event(name, "session_end", "%s delivered=%.0f/%.0f run=%.0fmin"
                     % (reason, zs["delivered"], self._target(zs),
                        zs["run_min"]))
+
+    def _retry_start(self, z, zs, sp):
+        """The zone still reads away_setpoint override_grace_s after our
+        charge_setpoint write: re-send it, and after START_TRIES writes end
+        the session (restored) and alert."""
+        name = z["name"]
+        sess = zs["session"]
+        probe = bool(sess.get("probe"))
+        tries = sess.get("tries", 1)
+        if tries >= START_TRIES:
+            msg = ("%s never showed %.1fC after %d writes (still %.1fC); "
+                   "%s abandoned." % (z["climate"], self.charge_setpoint,
+                                      tries, sp,
+                                      "probe" if probe else "charge"))
+            self._end_session(name, "setpoint not applied", restore=True)
+            self._alert("start:" + name, msg)
+            return
+        self._apply(z, self.charge_setpoint, "%s retry" % (
+            "probe" if probe else "charge start"), force=probe)
+        sess["set_at"] = self._time()
+        sess["tries"] = tries + 1
+
+    def _reset_orphan(self, z, zs, c, away):
+        """Safety net: a live zone sitting at charge_setpoint with no
+        session or restore, where that setpoint is our own last write and
+        nobody has changed it since, is left over from a session that
+        ended without a restore. Put it back to away_setpoint. Only while
+        away: at home bdl_modes owns the thermostats."""
+        name = z["name"]
+        sp = c["setpoint"]
+        lc = self._cmds().get(name)
+        orphan = (away and self._is_live(name) and sp is not None
+                  and abs(sp - self.charge_setpoint) <= SP_TOL
+                  and lc is not None and not lc.get("foreign")
+                  and abs(lc["sp"] - self.charge_setpoint) <= SP_TOL)
+        if not orphan:
+            zs.pop("orphan_since", None)
+            return
+        now = self._time()
+        since = zs.setdefault("orphan_since", now)
+        if now - max(since, lc["at"]) < self.orphan_reset_s:
+            return
+        zs.pop("orphan_since", None)
+        msg = ("%s was left at %.1fC with no charge running (since %s); "
+               "reset to %.1fC." % (
+                   z["climate"], sp,
+                   time.strftime("%H:%M", time.localtime(lc["at"])),
+                   self.away_setpoint))
+        self._invalidate(zs, "orphaned charge setpoint")
+        self._apply(z, self.away_setpoint, "orphan reset")
+        zs["restore"] = {"at": time.time(), "tries": 1, "force": False}
+        self._event(name, "orphan_reset", msg)
+        self._alert("orphan:" + name, msg)
+
+    def _alert(self, key, message):
+        """One-off problem: the _set_problem channels, sent now (no
+        confirm hold, no 'recovered')."""
+        nid = "thermal_battery_" + key.replace(":", "_").replace(".", "_")
+        self.log("PROBLEM [%s]: %s" % (key, message), level="ERROR")
+        try:
+            self.call_service("persistent_notification/create",
+                              title="Thermal Battery problem",
+                              message=message, notification_id=nid)
+        except Exception as exc:  # noqa: BLE001
+            self.log("notify failed: %s" % exc, level="ERROR")
+        for svc in self.notify_services:
+            try:
+                self.call_service(svc, title="Thermal Battery problem",
+                                  message=message)
+            except Exception as exc:  # noqa: BLE001
+                self.log("notify %s failed: %s" % (svc, exc), level="ERROR")
+        self._push("Thermal Battery problem", message)
 
     def _verify_restore(self, z, zs, c, now):
         r = zs["restore"]
@@ -3011,21 +3135,7 @@ class ThermalBattery(hass.Hass):
                 return
             self._pending.pop(key, None)
             self._problems[key] = message
-            self.log("PROBLEM [%s]: %s" % (key, message), level="ERROR")
-            try:
-                self.call_service("persistent_notification/create",
-                                  title="Thermal Battery problem",
-                                  message=message, notification_id=nid)
-            except Exception as exc:  # noqa: BLE001
-                self.log("notify failed: %s" % exc, level="ERROR")
-            for svc in self.notify_services:
-                try:
-                    self.call_service(svc, title="Thermal Battery problem",
-                                      message=message)
-                except Exception as exc:  # noqa: BLE001
-                    self.log("notify %s failed: %s" % (svc, exc),
-                             level="ERROR")
-            self._push("Thermal Battery problem", message)
+            self._alert(key, message)
             self._publish_status()
         elif self._pending.pop(key, None) is not None:
             self.log("transient [%s] cleared before alerting" % key,

@@ -334,21 +334,54 @@ class StaleStartTests(unittest.TestCase):
         self.assertIsNotNone(self.zs["restore"])
         self.app._alert.assert_called_once()
 
-    def test_restore_keeps_its_load_slot_until_a_fresh_baseline(self):
+    def test_restore_confirms_only_a_minute_after_the_write(self):
         self.start_after_stall()
         self.app._end_session("main_floor", "window end", restore=True)
-        # HA still shows the 12 it had before any of our writes
-        self.app._verify_restore(self.zone, self.zs,
-                                 self.app._climate(self.zone), 1300.0)
+        self.step(1300.0)               # 12 read 10 s after the 12 write
         self.assertIsNotNone(self.zs["restore"])
         self.assertEqual(self.app._active_load(), 2)
-        self.step(1400.0)               # no new report: still owed
-        self.assertIsNotNone(self.zs["restore"])
-        self.step(1500.0, sp=22.0)      # the late charge write lands
+        self.step(1360.0, sp=22.0)      # the late charge write lands
         self.assertEqual(self.writes(), [22.0, 12.0, 12.0])
-        self.step(1505.0, sp=12.0)      # HA reports 12 after our write
+        self.step(1365.0, sp=12.0)
+        self.assertIsNotNone(self.zs["restore"])
+        self.step(1425.0)               # 12, CONFIRM_S after our write
         self.assertIsNone(self.zs["restore"])
         self.assertEqual(self.app._active_load(), 0)
+
+    def test_late_22_after_a_confirmed_restore_is_reset(self):
+        self.app._alert = Mock()
+        self.start_after_stall()
+        self.app._end_session("main_floor", "window end", restore=True)
+        self.step(1360.0)
+        self.assertIsNone(self.zs["restore"])
+        self.step(1500.0, sp=22.0)      # an earlier charge write lands late
+        self.step(1799.0)
+        self.assertEqual(self.writes(), [22.0, 12.0])
+        self.step(1801.0)
+        self.assertEqual(self.writes(), [22.0, 12.0, 12.0])
+        self.app._alert.assert_called_once()
+
+    def test_22_long_after_a_confirmed_restore_is_left_alone(self):
+        self.start_after_stall()
+        self.app._end_session("main_floor", "window end", restore=True)
+        self.step(1360.0)
+        self.step(1290.0 + 1800)        # LATE_WRITE_S at 12: debt cleared
+        self.step(4000.0, sp=22.0)      # a person
+        for t in (4400.0, 9000.0):
+            self.step(t)
+        self.assertEqual(self.writes(), [22.0, 12.0])
+
+    def test_stuck_restore_keeps_its_load_slot_and_warns(self):
+        self.start_after_stall()
+        self.supervise(1292.0, sp=22.0)
+        self.app._end_session("main_floor", "window end", restore=True)
+        for t in range(1360, 1292 + 1900, 61):
+            self.step(float(t))         # HBX never takes the 12
+        self.assertIsNotNone(self.zs["restore"])
+        self.assertEqual(self.app._active_load(), 2)
+        warn = [c for c in self.app.log.call_args_list
+                if "unresolved" in c[0][0]]
+        self.assertEqual(len(warn), 1)
 
     def test_unavailable_restore_keeps_retrying(self):
         self.start_after_stall()
@@ -393,31 +426,46 @@ class StaleStartTests(unittest.TestCase):
         self.assertIsNotNone(self.zs["restore"])
         self.app._alert.assert_called_once()
 
-    def test_orphan_reset_leaves_home_mode_and_shadow_zones_alone(self):
+    def test_orphan_reset_leaves_home_mode_alone(self):
         self.start_after_stall()
         self.step(1292.0, sp=22.0)
         self.zs["session"] = None
         for t in (1300.0, 5000.0, 9000.0):
             self.step(t, away=False)     # bdl_modes owns home/preheat
-        self.step(9100.0)                # back to away: debt was dropped
+        self.step(9100.0)                # back to away: claim was dropped
         self.step(9999.0)
-        self.app._apply(self.other, 22.0, "probe", force=True)
-        for t in (10000.0, 10001.0, 20000.0):
-            self.step(t, sp=22.0 if t == 10000.0 else None, zone=self.other)
         self.assertEqual(self.writes(), [22.0])
-        self.assertEqual(self.writes("climate.ski_room"), [22.0])
 
-    def test_home_drops_an_owed_restore(self):
+    def test_orphaned_shadow_probe_is_reset_but_unknown_22_is_not(self):
+        other = self.app.live["zones"]["ski_room"]
+        self.at(1000.0)
+        self.app._apply(self.other, 22.0, "probe", force=True)
+        self.step(1001.0, sp=22.0, zone=self.other)  # probe lost its session
+        self.step(1302.0, zone=self.other)
+        self.assertEqual(self.writes("climate.ski_room"), [22.0, 12.0])
+        self.assertTrue(other["restore"]["force"])
+        # a shadow zone at 22 the app never wrote: not ours
+        self.kv.clear()
+        self.app._last_cmd = None
+        other["restore"] = None
+        for t in (2000.0, 2400.0, 9000.0):
+            self.step(t, sp=22.0 if t == 2000.0 else None, zone=self.other)
+        self.assertEqual(self.writes("climate.ski_room"), [22.0, 12.0])
+
+    def test_home_handoff_writes_nothing_and_quiesces(self):
+        self.app._tb, self.app._reconcile_pending = {}, False
         self.start_after_stall()
         self.step(1292.0, sp=22.0)
-        self.step(1300.0, away=False)    # home: session ends, 12 sent once
-        self.assertEqual(self.writes(), [22.0, 12.0])
-        self.step(1330.0, away=False)
+        self.away = False
+        self.step(1300.0, away=False)    # home: session ends, no write
+        self.assertIsNone(self.zs["session"])
         self.assertIsNone(self.zs["restore"])
+        self.assertNotIn("main_floor", self.kv["last_cmd"])
+        self.assertTrue(self.app._quiesced())
         self.step(1500.0, sp=21.0, away=False)  # bdl_modes' setpoint
         self.step(1600.0, sp=22.0, away=False)
         self.step(2000.0, away=False)
-        self.assertEqual(self.writes(), [22.0, 12.0])
+        self.assertEqual(self.writes(), [22.0])
 
     def test_start_rechecks_occupancy_at_dispatch(self):
         self.away = False                # preheat began during the stall
@@ -425,6 +473,32 @@ class StaleStartTests(unittest.TestCase):
         self.app._maybe_start_sessions(True, False, 1000.0)
         self.assertEqual(self.writes(), [])
         self.assertIsNone(self.zs["session"])
+
+    def test_occupancy_change_during_the_journal_save_stops_the_write(self):
+        save = self.app._kv_set
+
+        def slow_save(k, v):
+            save(k, v)
+            self.away = False            # preheat while the save ran
+        self.app._kv_set = slow_save
+        self.clock[0] = 1290.0
+        self.app._maybe_start_sessions(True, False, 1290.0)
+        self.assertEqual(self.writes(), [])
+        self.assertIsNone(self.zs["session"])
+        self.assertNotIn("main_floor", self.kv["last_cmd"])
+
+    def test_retry_rechecks_the_window_after_the_journal_save(self):
+        self.start_after_stall()
+        self.app.live["window_end"] = 1500.0
+        save = self.app._kv_set
+
+        def slow_save(k, v):
+            save(k, v)
+            self.clock[0] = 1600.0       # the save took past window end
+        self.app._kv_set = slow_save
+        self.supervise(1420.0)           # retry due, window still open
+        self.assertEqual(self.writes(), [22.0])
+        self.assertEqual(self.kv["last_cmd"]["main_floor"]["at"], 1290.0)
 
     def test_retry_respects_window_end_at_the_current_time(self):
         self.start_after_stall()
@@ -446,19 +520,57 @@ class StaleStartTests(unittest.TestCase):
         self.assertIsNone(self.zs["session"])
         self.assertEqual(self.writes(), [22.0, 12.0])
 
-    def test_restart_restores_owed_zone_and_only_alerts_unknown_22(self):
+    def restart(self):
+        self.app._last_cmd = self.app._unowned_set = None
+        self.app._recover_stuck_setpoints()
+
+    def test_restart_restores_only_our_own_22(self):
         self.app._alert = Mock()
-        self.app.zones = [self.zone, self.other]
-        self.app.live_zones = {"main_floor", "ski_room"}
         self.kv["last_cmd"] = {"main_floor": {
             "sp": 22.0, "at": 900.0, "owe": True, "last": 12.0}}
-        self.ha = {"main_floor": [22.0, 950.0], "ski_room": [22.0, 950.0]}
-        self.app._recover_stuck_setpoints()
+        self.ha["main_floor"] = [22.0, 950.0]
+        self.restart()
         self.assertEqual(self.writes(), [12.0])
         self.assertIsNotNone(self.zs["restore"])
-        self.assertEqual(self.writes("climate.ski_room"), [])
+        self.app._alert.assert_not_called()
+
+    def test_restart_leaves_a_setpoint_changed_while_down(self):
+        self.app._alert = Mock()
+        self.kv["last_cmd"] = {"main_floor": {
+            "sp": 22.0, "at": 900.0, "owe": True, "last": 22.0}}
+        self.ha["main_floor"] = [21.5, 950.0]
+        self.restart()
+        self.assertEqual(self.writes(), [])
+        self.assertIsNone(self.zs["restore"])
+        self.assertNotIn("main_floor", self.kv["last_cmd"])
         self.app._alert.assert_called_once()
-        self.assertIn("ski_room", self.app._alert.call_args[0][0])
+
+    def test_restart_at_baseline_writes_nothing_but_keeps_the_debt(self):
+        self.kv["last_cmd"] = {"main_floor": {
+            "sp": 22.0, "at": 900.0, "owe": True, "last": 12.0}}
+        self.restart()
+        self.assertEqual(self.writes(), [])
+        self.assertTrue(self.kv["last_cmd"]["main_floor"]["owe"])
+
+    def test_unknown_22_pushes_once_per_episode(self):
+        self.app._alert = Mock()
+        self.ha["main_floor"] = [22.0, 950.0]
+        self.restart()
+        self.restart()
+        self.assertEqual(self.writes(), [])
+        self.assertEqual([c.kwargs["push"] for c in
+                          self.app._alert.call_args_list], [True, False])
+        self.app._unowned_set = None
+        self.step(2000.0, sp=12.0)       # episode over
+        self.ha["main_floor"] = [22.0, 2100.0]
+        self.restart()
+        self.assertTrue(self.app._alert.call_args.kwargs["push"])
+
+    def test_alert_without_push_only_notifies_ha(self):
+        self.app._alert("orphan:x", "msg", push=False)
+        self.assertEqual([c[0] for c in self.calls],
+                         ["persistent_notification/create"])
+        self.app._push.assert_not_called()
 
     def test_callbacks_do_not_overlap(self):
         import threading
@@ -487,6 +599,28 @@ class StaleStartTests(unittest.TestCase):
         app._on_grade_time({})
         t.join()
         self.assertEqual(overlap, [False])
+
+    def test_tank_tick_does_not_wait_for_the_zone_lock(self):
+        import threading
+        import time as _time
+        app = self.app
+        app._tank_boost = Mock()
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with app._ctl:
+                held.set()
+                release.wait(2)
+        t = threading.Thread(target=hold)
+        t.start()
+        held.wait(1)
+        t0 = _time.monotonic()
+        app._tank_tick({})
+        took = _time.monotonic() - t0
+        release.set()
+        t.join()
+        app._tank_boost.assert_called_once()
+        self.assertLess(took, 1.0)
 
     def test_mqtt_connect_leaves_publishing_to_the_tick(self):
         app = self.app

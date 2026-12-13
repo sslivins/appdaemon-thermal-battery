@@ -742,6 +742,34 @@ class StaleStartTests(unittest.TestCase):
         self.assertIsNone(self.zs["restore"])
         self.assertNotIn("main_floor", self.kv["last_cmd"])
 
+    def test_skipped_start_keeps_the_earlier_restore_debt(self):
+        self.app._alert = Mock()
+        debt = {"sp": 12.0, "at": 900.0, "owe": True, "seen": True,
+                "force": False, "last": 12.0}
+        self.kv["last_cmd"] = {"main_floor": dict(debt)}
+        self.person_during_save(22.0)    # our delayed 22 lands meanwhile
+        self.clock[0] = 1290.0
+        self.app._maybe_start_sessions(True, False, 1290.0)
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.kv["last_cmd"]["main_floor"], debt)
+        self.step(1300.0)
+        self.step(1601.0)                # the orphan reset still sees it
+        self.assertEqual(self.writes(), [12.0])
+
+    def test_deadline_is_checked_after_the_setpoint_read(self):
+        self.start_after_stall()
+        self.app.live["window_end"] = 1500.0
+        self.at(1420.0)
+        c = self.app._climate(self.zone)
+        read = self.app._climate
+
+        def slow_read(z):
+            self.clock[0] = 1600.0       # the HA read ran past window end
+            return read(z)
+        self.app._climate = slow_read
+        self.app._supervise(self.zone, self.zs, c, True, False, 1420.0)
+        self.assertEqual(self.writes(), [22.0])
+
     def test_callbacks_do_not_overlap(self):
         import threading
         import time as _time

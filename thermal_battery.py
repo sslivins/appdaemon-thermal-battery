@@ -879,10 +879,6 @@ class ThermalBattery(hass.Hass):
             if charge:
                 rollback()
                 return False
-        if gate is not None and not gate():
-            rollback()
-            self._save_cmds()
-            return False
         # a person may have changed it since the caller's read: a charge
         # write needs the baseline (or our own 22, for a retry); a restore
         # only puts back our own charge_setpoint (or re-sends itself)
@@ -898,13 +894,20 @@ class ThermalBattery(hass.Hass):
             ok = (now_sp is None or abs(now_sp - sp) <= SP_TOL
                   or abs(now_sp - self.charge_setpoint) <= SP_TOL)
         if not ok:
-            cmds.pop(name, None)
+            if charge and not sess:
+                rollback()   # a fresh start: keep any earlier debt as it was
+            else:
+                cmds.pop(name, None)
             self._save_cmds()
             self.log("%s: reads %.1fC (not ours), %.1fC (%s) not sent"
                      % (z["climate"], now_sp, temp, why))
             if sess:
                 self._invalidate(zs, "override during charge %.1f" % now_sp)
                 self._end_session(name, "manual override", restore=False)
+            return False
+        if gate is not None and not gate():   # limits at a fresh time
+            rollback()
+            self._save_cmds()
             return False
         if not self._is_away():
             # last check before the dispatch. bdl_modes owns the
@@ -2202,7 +2205,7 @@ class ThermalBattery(hass.Hass):
         occupancy snapshot can be minutes old (a slow tick), and once it's
         home/preheat bdl_modes owns the thermostats."""
         return self._apply(z, self.charge_setpoint, why, force=force,
-                           gate=lambda: self._is_away() and ok(self._time()))
+                           gate=lambda: ok(self._time()))
 
     @staticmethod
     def _added_load(z, zs):

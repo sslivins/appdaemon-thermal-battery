@@ -655,6 +655,52 @@ class StaleStartTests(unittest.TestCase):
         self.assertEqual(self.writes(), [22.0])
         self.assertNotIn("main_floor", self.kv["last_cmd"])
 
+    def test_terminate_never_overwrites_a_person(self):
+        self.app._mqtt = None
+        self.start_after_stall()
+        self.supervise(1292.0, sp=22.0)
+        self.at(1300.0, 21.5)            # set after the last tick, then reload
+        self.app._terminate()
+        self.assertEqual(self.writes(), [22.0])
+        self.assertIsNone(self.zs["restore"])
+        self.assertNotIn("main_floor", self.kv["last_cmd"])
+
+    def test_orphan_reset_never_overwrites_a_person(self):
+        self.app._alert = Mock()
+        self.start_after_stall()
+        self.step(1292.0, sp=22.0)
+        self.zs["session"] = None
+        self.step(1300.0)
+        save = self.app._kv_set
+
+        def slow_save(k, v):
+            save(k, v)
+            self.ha["main_floor"] = [21.5, 1601.0]  # chosen during the save
+        self.app._kv_set = slow_save
+        self.step(1601.0)
+        self.assertEqual(self.writes(), [22.0])
+        self.assertIsNone(self.zs["restore"])
+        self.assertNotIn("main_floor", self.kv["last_cmd"])
+
+    def test_restart_with_journal_debt_only_reserves_the_load(self):
+        self.kv["last_cmd"] = {"main_floor": {
+            "sp": 22.0, "at": 900.0, "owe": True, "last": 12.0}}
+        self.ha["main_floor"] = [None, 950.0]   # crashed after the 22
+        self.restart()
+        self.assertEqual(self.writes(), [])
+        self.assertIsNotNone(self.zs["restore"])
+        self.assertEqual(self.app._active_load(), 2)
+
+    def test_unavailable_with_a_stale_12_never_confirms(self):
+        self.start_after_stall()
+        self.supervise(1292.0, sp=22.0)
+        self.app._end_session("main_floor", "window end", restore=True)
+        self.app._climate = lambda z: {"setpoint": 12.0,
+                                       "available": False}
+        self.step(1400.0)
+        self.assertIsNotNone(self.zs["restore"])
+        self.assertEqual(self.writes(), [22.0, 12.0, 12.0])  # retried
+
     def test_callbacks_do_not_overlap(self):
         import threading
         import time as _time

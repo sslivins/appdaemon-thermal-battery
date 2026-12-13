@@ -53,12 +53,16 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
     start a charge. Every other zone write (`away_setpoint` from a
     restore, retry, orphan reset, backup or terminate) re-reads
     occupancy too: if it isn't away, nothing is written and the zone's
-    debt and ownership are dropped.
+    debt and ownership are dropped. It also re-reads the setpoint: if
+    the zone shows anything but `charge_setpoint` or `away_setpoint`
+    (a person), nothing is written and ownership is dropped.
   - *Restore journal.* Kv `last_cmd` records, per zone, the app's last
     setpoint write and whether a restore to `away_setpoint` is owed. It
     is saved before every `charge_setpoint` write (no save, no write).
     A restore is confirmed when the app reads `away_setpoint` at least
-    60 s after its restore write was dispatched (AppDaemon clock only). Until then
+    60 s after its restore write was dispatched (AppDaemon clock only),
+    with the thermostat available (a stale attribute on an unavailable
+    entity doesn't count). Until then
     it keeps its `load` slot and is re-sent every minute, also while
     the thermostat is unavailable; after 30 min it logs a warning but
     keeps the slot. After a confirmed restore the debt is kept until 30
@@ -90,8 +94,9 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
     is re-sent only if the zone reads exactly `charge_setpoint`. Any
     other value means someone changed it while the app was down: the
     debt is dropped with an alert (`changed:<zone>`) and nothing is
-    written. At `away_setpoint` or unavailable, nothing is written and a
-    pending restore keeps its load slot until the tick resolves it. A live zone at `charge_setpoint` with no
+    written. At `away_setpoint` or unavailable, nothing is written and
+    the debt keeps (or gets) a restore holding its load slot until the
+    tick resolves it. A live zone at `charge_setpoint` with no
     journal entry only alerts (`orphan:<zone>`, pushed once per
     episode); it isn't provably the app's.
   - All callbacks that touch zones or the plan (tick, grade, predict,

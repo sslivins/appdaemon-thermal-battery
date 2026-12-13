@@ -892,6 +892,18 @@ class ThermalBattery(hass.Hass):
             rollback()
             self._save_cmds()
             return False
+        if not charge:
+            # a person may have changed it since the caller's read: only
+            # put back our own charge_setpoint (or re-send away_setpoint)
+            c = self._climate(z)
+            now_sp = c["setpoint"] if c["available"] else None
+            if now_sp is not None and abs(now_sp - sp) > SP_TOL and abs(
+                    now_sp - self.charge_setpoint) > SP_TOL:
+                cmds.pop(name, None)
+                self._save_cmds()
+                self.log("%s: reads %.1fC (not ours), %.1fC (%s) not sent"
+                         % (z["climate"], now_sp, temp, why))
+                return False
         cmds[name]["at"] = self._time()   # CONFIRM_S counts from dispatch
         self.call_service("climate/set_temperature", entity_id=z["climate"],
                           temperature=temp)
@@ -3050,6 +3062,8 @@ class ThermalBattery(hass.Hass):
         """Per tick: the setpoint journal, then the session, the owed
         restore, or the orphan check."""
         name = z["name"]
+        if not c["available"]:
+            c = dict(c, setpoint=None)   # a stale attribute proves nothing
         sp = c["setpoint"]
         if (sp is not None and abs(sp - self.charge_setpoint) > SP_TOL
                 and name in self._unowned()):
@@ -3317,7 +3331,8 @@ class ThermalBattery(hass.Hass):
                                        "force": bool(zs["restore"].get(
                                            "force")), "last": None})
             lc = cmds.get(name)
-            sp = self._climate(z)["setpoint"]
+            c = self._climate(z)
+            sp = c["setpoint"] if c["available"] else None
             at_charge = (sp is not None
                          and abs(sp - self.charge_setpoint) <= SP_TOL)
             if lc and lc.get("owe") and not lc.get("foreign"):
@@ -3334,8 +3349,11 @@ class ThermalBattery(hass.Hass):
                     self._alert("changed:" + name,
                                 "%s was set to %.1fC while the app was "
                                 "down; left alone." % (z["climate"], sp))
-                # at away_setpoint or unavailable: a pending restore keeps
-                # its object and load slot; the tick resolves it
+                # at away_setpoint or unavailable: nothing is written; the
+                # debt keeps a restore (and its load slot) for the tick
+                if not zs.get("restore") and name in cmds:
+                    zs["restore"] = {"at": lc["at"], "tries": 1,
+                                     "force": bool(lc.get("force"))}
                 continue
             zs["restore"] = None
             if lc is None and self._is_live(name) and at_charge:

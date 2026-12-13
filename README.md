@@ -46,6 +46,72 @@ budget[zone] = k[zone] x forecast heating-degree-hours (next 24 h, base 15 C)
   `away_setpoint` once its budget is delivered, it hits `max_run_min`
   (optional per zone; defaults to the window length), or the
   window ends.
+  - *Occupancy.* Every `charge_setpoint` write (charge, retry or
+    probe) checks, in order after the journal save: the zone's setpoint,
+    occupancy, then the window/probe limits at a fresh clock (local, no
+    I/O, so nothing slow sits between it and the dispatch), so a tick that
+    stalled across a switch to home/preheat or past the window doesn't
+    start a charge. Every other zone write (`away_setpoint` from a
+    restore, retry, orphan reset, backup or terminate) re-reads
+    occupancy too: if it isn't away, nothing is written and the zone's
+    debt and ownership are dropped. Before that it re-reads the
+    setpoint: a `charge_setpoint` write needs the
+    zone at `away_setpoint` (or at `charge_setpoint` for a retry), and
+    an `away_setpoint` write needs it at either. Anything else is a
+    person: nothing is written, ownership is dropped and a running
+    session ends as a manual override. A fresh start skipped because the
+    zone reads `charge_setpoint` (maybe our own late write) only rolls
+    back its own journal entry, so earlier debt stays for the orphan
+    reset.
+  - *Restore journal.* Kv `last_cmd` records, per zone, the app's last
+    setpoint write and whether a restore to `away_setpoint` is owed. It
+    is saved before every `charge_setpoint` write (no save, no write).
+    A restore is confirmed when the app reads `away_setpoint` at least
+    60 s after its restore write was dispatched (AppDaemon clock only),
+    with the thermostat available (a stale attribute on an unavailable
+    entity doesn't count). Until then
+    it keeps its `load` slot and is re-sent every minute, also while
+    the thermostat is unavailable; after 30 min it logs a warning but
+    keeps the slot. After a confirmed restore the debt is kept until 30
+    min after the write (whatever the zone reads then, unless it shows
+    `charge_setpoint` and is about to be reset), so a late
+    `charge_setpoint` that lands in that time gets an orphan reset. When occupancy leaves away,
+    the app writes nothing and drops every debt and session: bdl_modes
+    owns the thermostats.
+  - *Start check.* The `override_grace_s` (120 s) grace counts from the
+    write itself, not the tick's start (a slow tick, e.g. during the
+    daily slab refit, can start minutes earlier). If the thermostat still
+    reads `away_setpoint` after the grace, the write never landed: it is
+    re-sent, and after 3 writes the session ends (restored) with an
+    alert. A retry is not sent once the window, runtime or probe limit
+    has passed (the session ends normally instead). Any setpoint other
+    than `away_setpoint`/`charge_setpoint`, or `away_setpoint` after the
+    thermostat showed `charge_setpoint`, is a manual override at once:
+    the session ends and the setpoint is left alone. This is checked
+    before a backup ends the session, so the backup's restore never
+    overwrites a person's setpoint.
+  - *Orphan reset.* A live zone (or a forced shadow probe's zone) that
+    reads `charge_setpoint` with no
+    session or restore running, where the journal says a restore is owed
+    and nobody has changed the setpoint since, is put back to
+    `away_setpoint` after `orphan_reset_min` (5) and alerts
+    (`orphan_reset` event). Only in away mode; a person's setpoint
+    (any value the app didn't write, even a later 22) is never touched.
+  - *Startup.* After a crash or reload (in away mode), an owed restore
+    is re-sent only if the zone reads exactly `charge_setpoint`. Any
+    other value means someone changed it while the app was down: the
+    debt is dropped with an alert (`changed:<zone>`) and nothing is
+    written. At `away_setpoint` or unavailable, nothing is written and
+    the debt keeps (or gets) a restore holding its load slot until the
+    tick resolves it. A live zone at `charge_setpoint` with no
+    journal entry only alerts (`orphan:<zone>`, pushed once per
+    episode); it isn't provably the app's.
+  - All callbacks that touch zones or the plan (tick, grade, predict,
+    weather retry, startup, terminate) run under one lock, so they
+    never interleave. The tank has its own lock, so its protective
+    restore never waits for a slow zone tick. MQTT reconnects only mark the state for the next
+    tick to publish.
+  - A tick that takes longer than `tick_s` logs a `slow tick` warning.
 - **Tank boost** (`tank_boost`). The radiant supply is the buffer tank, so
   a hotter tank charges faster at a lower COP (about 10% at 35 °C vs 28 °C).
   While a live zone charges and the window-open slab decision said it was
@@ -426,6 +492,14 @@ These conditions raise an HA persistent notification, set
 - stale or unavailable sensors
 - an unavailable thermostat
 - a failed setpoint restore
+- a charge or probe whose setpoint write never showed (sent at once, no auto-clear)
+- a zone left at `charge_setpoint` with no charge running, reset to
+  `away_setpoint` (sent at once, no auto-clear)
+- at startup, a live zone at `charge_setpoint` with no journal entry
+  (left alone; pushed once until the zone reads another value, the HA
+  notification repeats on each reload)
+- at startup, an owed restore whose zone was changed while the app was
+  down (debt dropped, nothing written)
 - a failed plan
 - a crashed tick
 
@@ -450,8 +524,9 @@ restarts don't send pushes. Each push is also logged as a
 ## Entities (MQTT discovery)
 
 - `sensor.thermal_battery_status`: `dry_run` / `idle` / `charging` / `home`.
-  Attribute `quiesced` is true once home mode has ended every session, every
-  setpoint restore is confirmed, no boost is running, and any tank restore
+  Attribute `quiesced` is true once home mode has ended every session and
+  dropped every setpoint restore debt (home mode writes nothing; bdl_modes
+  owns the thermostats), no boost is running, and any tank restore
   has at least been sent (`tank_reconcile_pending` false). While the tank
   restore waits out its settle time, `tank_restore_settling` (and
   `tank_restore_owed`) are true; the app keeps re-sending normal until

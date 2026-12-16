@@ -611,3 +611,49 @@ each cycle, then averages cycles equally. Positive low bias means too warm.
 
 Use no-call days to check passive forecasts. Neither group establishes causal
 heat response or electrical savings; validate on fresh dates before control use.
+
+### Capacity, COP and offline schedules
+
+```sh
+python -m tools.thermal_inputs history.db plant.csv
+python -m tools.schedules history.db plant.csv
+python -m tools.schedules history.db plant.csv --day 2026-12-15
+```
+
+Use a private CSV outside the checkout. Pivot HVAC metrics `temps_raw` by
+offset-aware ISO `ts`, one row per timestamp, columns `out_temp` (C) and
+`hp1_power,hp1_thermal,hp1_compressor,hp1_mode` plus the same four for `hp2`.
+Power is in W, compressor is 0/1 and mode 1 is heating. Leave missing values
+blank. Include prior heating days. Do not mix in cooling season.
+
+`thermal_inputs` compares the old positive-bin percentile with the median
+of 27+ calling minutes scaled to 30 minutes, shrunk toward the 200 C-minute
+fallback. Both use earlier bins within 21 days. Overnight drift is anchored
+to the first observed night median; scoring ends before the first call and
+requires four more hours. These are coast diagnostics, not day-ahead errors.
+
+COP is gross heating output divided by pump input (including defrost draw,
+not heat withdrawn by defrost, circulation or resistance backup). The tool
+uses complete intervals up to 120 seconds, days with at least 95% coverage
+and 3 C bins with at least 10 kWh of prior input, clamping to the nearest
+supported bin. Electricity WAPE uses known thermal output on days with at
+least 1 kWh input; it is not a forecast of building demand.
+
+`--day` uses only initial decisions, pre-decision delivery, archived weather
+and earlier plant days. It does not require a grade. The comparison uses the
+same planner on jointly graded days, replaying the slab model with measured
+outdoor temperatures and forecast sun until the next 09:00. The target
+benchmark uses recorded targets but not live replans, boosts or interruptions.
+The energy policy searches one contiguous block per zone in priority order,
+requires a COP advantage over displaced calls, and rejects higher modeled
+deficit or costs at either thermostat release assumption. It debits depleted
+terminal storage without banking speculative surplus. The report also shows
+a symmetric store adjustment for sensitivity.
+
+Only forced calls obey the shared dispatch limit. Thermostat recovery is never
+suppressed; the report counts potential overload hours. A step is 30 minutes,
+not an emulation of actual thermostat timing. The scenarios share a model,
+not independent measured outcomes. They exclude tank dynamics, competing
+flow, shadow-zone demand and backup consumption. Compare electrical proxies
+within a zone only: flow calibration is missing. Never sum them as house kWh.
+These tools do not change the running controller.

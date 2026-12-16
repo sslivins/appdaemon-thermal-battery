@@ -579,3 +579,35 @@ python3 ~/docker/appdaemon/conf/apps/thermal_battery/tools/report.py --days 3
 ```
 
 Shows the current plan and charge per zone, graded cycles (morning low, k change and reason), learned `k`, shadow predictions (old model, slab model and last night's low) with MAE, heat calls with the return dip and median loop transit per zone, the last 24 h of events, and problems found in the log.
+
+## Offline thermal replay
+
+From the repository root, run `python -m tools.replay /path/to/thermal_battery.db`
+on a consistent SQLite backup with current Vancouver timezone data. The tool
+opens the backup read-only. Do not commit the database or reports.
+
+For each zone, the first 12 usable graded cycles warm up the models. Each
+subsequent fit uses only cycles complete by that decision. Replay uses the
+stored initial state, the latest forecast snapshot at or before the recorded
+half-hour boundary (at most one hour old), and six hours of prior telemetry.
+It checks the reconstructed 22:00 to 09:00 low against the recorded grade and
+reports exclusions. The path metric averages half-hour absolute errors within
+each cycle, then averages cycles equally. Positive low bias means too warm.
+
+- `hold` keeps the last air median constant; `slab` replays the recorded
+  two-node model. `hybrid` learns separate gains for passive drift and the
+  incremental effect of heat, regularized toward the original model.
+- `passive` and `response` are separate ridge fits to temperature changes.
+  They include the initial main-floor temperature gap as a proxy for coupling,
+  not a measurement of heat transfer. Only `response` includes a delayed
+  post-decision heat input. `prior low` uses only matched consecutive days.
+- On call days the **actual** subsequent heat schedule is a supplied input,
+  not a day-ahead prediction. `-off` removes that input without refitting,
+  scoring against the same heated observations to test its predictive value.
+  These are not measured outcomes of withholding heat. Call days include
+  thermostat recovery, so the schedule may itself reveal cold conditions.
+  The 30-minute count is cumulative runtime, not necessarily one call.
+  The delivery proxy is temperature difference times minutes, not kWh.
+
+Use no-call days to check passive forecasts. Neither group establishes causal
+heat response or electrical savings; validate on fresh dates before control use.

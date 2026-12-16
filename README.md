@@ -657,3 +657,21 @@ not independent measured outcomes. They exclude tank dynamics, competing
 flow, shadow-zone demand and backup consumption. Compare electrical proxies
 within a zone only: flow calibration is missing. Never sum them as house kWh.
 These tools do not change the running controller.
+
+### Scheduled shadow observer
+
+CI packages `thermal-shadow.pyz` without AppDaemon, credentials or control code.
+Run as an unprivileged user with `umask 077` outside the apps tree. Use a
+single-instance lock, e.g. from cron every five minutes:
+
+```sh
+flock -n observer.lock python3 thermal-shadow.pyz /path/to/conf/apps ./records
+```
+
+Use `--seed` once to include yesterday. The observer opens both SQLite sources
+with `mode=ro`, caches prior daily COP bins (75-day lookback), and records the
+first proposal per date, not subsequent replans. It marks late reconstructions
+retrospective. `status.json` is the heartbeat. After grading, a separate
+`YYYY-MM-DD.actual.json` contains the live outcomes and exclusion reasons.
+The live outcomes are not measurements of the proposed schedule. Remove only
+the observer cron entry to stop it; no controller restart is needed.

@@ -11,3 +11,15 @@ jobs:
         with:
           python-version: "3.13"
       - run: python -m unittest discover -s tests
+      - name: Package read-only observer
+        run: |
+          mkdir -p observer/tools
+          cp tb_model.py tb_slab.py observer/
+          cp tools/{replay,schedules,thermal_inputs,shadow}.py observer/tools/
+          touch observer/tools/__init__.py
+          python -m zipapp observer -m tools.shadow:main -o thermal-shadow.pyz
+          python thermal-shadow.pyz --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thermal-shadow
+          path: thermal-shadow.pyz

@@ -82,31 +82,35 @@ def chronological(stream):
 
 def plant(path):
     """Daily outdoor bins of Wh input and gross heating Wh for both pumps."""
+    with path.open(newline="") as f:
+        return integrate(chronological(f))
+
+
+def integrate(records):
     days = defaultdict(lambda: defaultdict(lambda: [0.0, 0.0]))
     coverage = defaultdict(float)
     tz = ZoneInfo("America/Vancouver")
     previous = None
-    with path.open(newline="") as f:
-        for stamp, row in chronological(f):
-            if previous:
-                start, last = previous
-                seconds = stamp.timestamp() - start.timestamp()
-                if seconds <= 0:
-                    raise ValueError("plant samples must be in chronological order")
-                if seconds <= 120 and all(last.values()):
-                    bucket = math.floor(float(last["out_temp"]) / 3)
-                    day = start.astimezone(tz).date()
-                    coverage[day] += seconds
-                    pair = days[day][bucket]
-                    for hp in ("hp1_", "hp2_"):
-                        power = float(last[hp + "power"])
-                        mode = float(last[hp + "mode"])
-                        if mode == 2:
-                            raise ValueError("cooling data in heating study")
-                        pair[0] += power * seconds / 3600
-                        if mode == 1 and float(last[hp + "compressor"]) and power >= 200:
-                            pair[1] += float(last[hp + "thermal"]) * seconds / 3600
-            previous = stamp, row
+    for stamp, row in records:
+        if previous:
+            start, last = previous
+            seconds = stamp.timestamp() - start.timestamp()
+            if seconds <= 0:
+                raise ValueError("plant samples must be in chronological order")
+            if seconds <= 120 and all(last.values()):
+                bucket = math.floor(float(last["out_temp"]) / 3)
+                day = start.astimezone(tz).date()
+                coverage[day] += seconds
+                pair = days[day][bucket]
+                for hp in ("hp1_", "hp2_"):
+                    power = float(last[hp + "power"])
+                    mode = float(last[hp + "mode"])
+                    if mode == 2:
+                        raise ValueError("cooling data in heating study")
+                    pair[0] += power * seconds / 3600
+                    if mode == 1 and float(last[hp + "compressor"]) and power >= 200:
+                        pair[1] += float(last[hp + "thermal"]) * seconds / 3600
+        previous = stamp, row
     return {day: bins for day, bins in days.items() if coverage[day] >= 0.95 * 86400}
 
 
